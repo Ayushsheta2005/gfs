@@ -190,7 +190,8 @@ the no-consensus case, and stay until the metadata path becomes a real
 replicated log.
 
 `at_most_one_leader_per_term` and `term_never_decreases` never fired, before
-or after. The election logic was already sound; it was everything built on
-top of it that was not.
+or after. That says less than it seems to: the model keeps a node's vote
+across a crash, while `master.py` does not write it to disk. A real master
+that restarts within a term could vote twice.
 
 Shrinking reduces 40-fault schedules to 3–10 faults.
