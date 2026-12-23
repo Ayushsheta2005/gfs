@@ -2567,6 +2567,10 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
             # Update chunk size
             chunk = self.master.chunks[chunk_handle]
             old_size = chunk.size
+            # The client sends offset + length of its own write. Overwriting
+            # the start of a chunk, or updates arriving out of order, must
+            # not shrink it.
+            new_size = max(old_size, new_size)
             chunk.size = new_size
             # The hot/warm clock. Without this every chunk looks cold from
             # the moment it is allocated and EC would fight live writes.
