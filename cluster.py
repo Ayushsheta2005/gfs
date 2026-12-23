@@ -11,6 +11,7 @@ directory, so a whole cluster is `with LocalCluster(...) as c:`.
 
 import atexit
 import os
+import random
 import shutil
 import signal
 import socket
@@ -29,26 +30,30 @@ if not os.path.exists(PYTHON):
 _HANDED_OUT_PORTS = set()
 
 
-def free_port(attempts: int = 50) -> int:
-    """Ask the OS for an unused port.
+# Below the range the OS hands to outgoing connections (32768+ on Linux,
+# 49152+ on macOS).
+PORT_RANGE = range(20000, 30000)
 
-    Two guards beyond the naive version, both learned from flaky tests:
 
-    * A port handed out earlier in this process is never handed out again.
-      The OS will happily return the same ephemeral port twice in a row if
-      nothing has bound it yet, and the second component then collides with
-      the first.
-    * The port is re-probed before being returned. A cluster that was just
-      torn down can still hold a listening socket for a moment, and binding
-      to it fails in a way that surfaces much later as an unrelated timeout.
+def free_port(attempts: int = 200) -> int:
+    """Pick an unused port for a component that will bind it a moment later.
+
+    Asking the OS for "any free port" (bind to 0) looks simpler and is what
+    this used to do, but those ports come from the range every outgoing
+    connection also draws from. A cluster opens dozens of gRPC connections
+    while it boots, so one of them could take a port between this function
+    returning it and the server binding it, or while a killed server was
+    waiting to be restarted on it.
+
+    A port handed out earlier in this process is never handed out again.
     """
-    for _ in range(attempts):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(('127.0.0.1', 0))
-            port = s.getsockname()[1]
-        if port in _HANDED_OUT_PORTS:
+    for port in random.sample(PORT_RANGE, attempts):
+        if port in _HANDED_OUT_PORTS or port_open('127.0.0.1', port, timeout=0.05):
             continue
-        if port_open('127.0.0.1', port, timeout=0.05):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(('', port))
+        except OSError:
             continue
         _HANDED_OUT_PORTS.add(port)
         return port
@@ -175,7 +180,7 @@ class LocalCluster:
                 argv += ['--peers'] + peers
             self.masters.append(self._spawn(name, 'master', port, argv, data_dir))
 
-        self._await_ports([m.port for m in self.masters], timeout=20.0)
+        self._await_ports(self.masters, timeout=20.0)
 
         for i in range(self.n_chunkservers):
             port = free_port()
@@ -186,28 +191,32 @@ class LocalCluster:
                     '--port', str(port),
                     '--storage-dir', data_dir,
                     '--log-level', self.log_level,
+                    # Otherwise it advertises the Wi-Fi address, and a
+                    # network change mid-run makes it unreachable.
+                    '--external-address', '127.0.0.1',
                     '--masters'] + addrs
             self.chunkservers.append(
                 self._spawn(name, 'chunkserver', port, argv, data_dir))
 
-        self._await_ports([c.port for c in self.chunkservers], timeout=30.0)
+        self._await_ports(self.chunkservers, timeout=30.0)
         self._started = True
 
         if wait_for_leader:
             self.await_leader(timeout=timeout)
         return self
 
-    def _await_ports(self, ports: List[int], timeout: float):
+    def _await_ports(self, procs: List[Proc], timeout: float):
         deadline = time.time() + timeout
-        pending = set(ports)
+        pending = list(procs)
         while pending and time.time() < deadline:
-            for p in list(pending):
-                if port_open('127.0.0.1', p):
-                    pending.discard(p)
+            for p in pending:
+                if not p.alive():
+                    raise RuntimeError(f'{p!r} exited during start-up\n{p.tail()}')
+            pending = [p for p in pending if not port_open('127.0.0.1', p.port)]
             if pending:
                 time.sleep(0.1)
         if pending:
-            raise RuntimeError(f'ports never opened: {sorted(pending)}\n{self.diagnostics()}')
+            raise RuntimeError(f'ports never opened: {pending}\n{self.diagnostics()}')
 
     # ------------------------------------------------------------- client
     @property
@@ -368,7 +377,7 @@ class LocalCluster:
             proc.argv, cwd=HERE, env=self._env(),
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         if wait:
-            self._await_ports([proc.port], timeout=30.0)
+            self._await_ports([proc], timeout=30.0)
         return proc
 
     # --------------------------------------------------------------- admin
@@ -425,6 +434,9 @@ def main():
     ap.add_argument('--root', type=str, default=None)
     ap.add_argument('--log-level', type=str, default='INFO')
     args = ap.parse_args()
+
+    # A plain `kill` would skip atexit and leave every child running.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
     c = LocalCluster(masters=args.masters, chunkservers=args.chunkservers,
                      root=args.root, log_level=args.log_level)
