@@ -243,15 +243,18 @@ def test_a_lost_shard_is_rebuilt(cluster):
     lost = shard_files(victim)
     victim.kill()
 
+    # Wait on the death, which is permanent, rather than on "degraded", which
+    # a prompt repair clears again before a poll has to see it.
     cluster.await_condition(
-        lambda s: s.get('ec_chunks_degraded', 0) >= 1, timeout=60,
-        describe=lambda s: f"degraded={s.get('ec_chunks_degraded')}")
+        lambda s: s['live_chunkservers'] == len(cluster.chunkservers) - 1, timeout=60,
+        describe=lambda s: f"live={s.get('live_chunkservers')}")
 
     survivors = [p for p in cluster.chunkservers if p.alive()]
     deadline = time.time() + 90
     while time.time() < deadline:
         rebuilt = sum(1 for p in survivors if shard_files(p))
-        if cluster.status().get('ec_chunks_degraded', 1) == 0:
+        if (cluster.status().get('ec_chunks_degraded', 1) == 0
+                and rebuilt >= N_SHARDS):
             print(f'shard rebuilt; {rebuilt} servers now hold shards')
             assert cluster.client().read_file('/ec/repair.bin') == payload
             return
