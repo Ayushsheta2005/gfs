@@ -142,19 +142,24 @@ def test_a_replaced_primary_is_refused(servers):
 
 
 def test_one_secondary_that_knows_a_newer_version_is_enough_to_refuse(servers):
-    """The replaced primary may not have heard of its successor. One ack is
-    normally enough for success, but not when the other secondary says the
-    lease has moved on."""
+    """The replaced primary may not have heard of its successor. The one that
+    refuses is the up-to-date one, so it is not reported as failed."""
     a, b, c = servers
-    assert b.write(b'NEWER', [], version=2).success       # a and c know nothing
-    r = a.write(b'stale', [b, c], version=1)
-    assert not r.success and 'stale' in r.message
-    assert b.data() == b'NEWER'
+    assert a.write(b'first', [b, c], version=1).success
+    b.write(b'NEWER', [], version=2)       # refused, but b now knows version 2
+    for r in (a.write(b'stale', [b, c], version=1), a.append(b'stale', [b, c], version=1)):
+        assert not r.success and 'stale' in r.message and not r.failed_servers
+    assert b.data() == b'first'
 
 
-def test_two_primaries_forwarding_to_each_other_do_not_deadlock(servers):
+def test_two_primaries_forwarding_to_each_other_do_not_deadlock(servers, monkeypatch):
     """Each holds its own lock on the chunk while waiting for the other."""
     a, b, c = servers
+    for s in (a, b):        # long enough for both to be holding their lock
+        def slow(*args, real=s.core.write_chunk_data):
+            time.sleep(0.1)
+            return real(*args)
+        monkeypatch.setattr(s.core, 'write_chunk_data', slow)
     for round_ in range(5):
         old, new = 2 * round_ + 1, 2 * round_ + 2
         jobs = [lambda: a.write(b'a' * 1000, [b, c], version=old),
@@ -165,6 +170,73 @@ def test_two_primaries_forwarding_to_each_other_do_not_deadlock(servers):
         assert any(r.success for r in results[1::2])
         assert b.write(b'end', [a, c], version=new).success
         assert a.data() == b.data() == c.data()
+
+
+# ------------------------------------------------- every replica must have it
+def test_a_mutation_that_misses_a_replica_is_not_confirmed(servers, monkeypatch):
+    """One of two secondaries used to be enough. The other could then become
+    primary, append at its own shorter length, and overwrite the confirmed
+    record on every replica."""
+    a, b, c = servers
+    assert a.append(b'one|', [b, c]).success
+    with monkeypatch.context() as broken:
+        broken.setattr(c.core, 'write_chunk_data', lambda *_: False)
+        for r in (a.append(b'two|', [b, c]), a.write(b'two|', [b, c], offset=4)):
+            assert not r.success
+            assert list(r.failed_servers) == [f'127.0.0.1:{c.port}']
+
+
+def test_a_lone_replica_confirms_nothing(servers):
+    a, b, c = servers
+    assert not a.append(b'x', []).success
+    assert not a.write(b'x', []).success
+
+
+def test_a_copied_replica_refuses_writers_that_do_not_know_the_copy(servers):
+    """A mutation that arrives after the copy was read would be on every
+    replica its client knows, and missing from the new one."""
+    a, b, c = servers
+    assert a.append(b'one|', [b], version=5).success
+    assert c.core._clone_chunk(CHUNK, [('127.0.0.1', b.port, 'b')], 5)
+    assert c.data() == b'one|'
+    assert not a.append(b'two|', [b], version=5).success
+    assert a.append(b'two|', [b, c], version=6).success
+    assert c.data().endswith(b'two|')
+
+
+def test_a_replica_still_knows_its_version_after_a_restart(servers, tmp_path):
+    """The master tells by it whether the replica missed anything."""
+    a, b, c = servers
+    assert a.append(b'x', [b, c], version=7).success
+    for i in range(3):
+        again = CS.GFSChunkServer(server_id=f's{i}', port=1, log_level='ERROR',
+                                  storage_dir=str(tmp_path / f's{i}'))
+        assert again.chunks[CHUNK].version == 7
+
+
+def test_pushed_data_is_dropped_everywhere_once_applied(servers, monkeypatch):
+    """Secondaries kept every byte ever written to them."""
+    a, b, c = servers
+    chain = [f'127.0.0.1:{s.port}' for s in (b, c)]
+
+    def push(data_id):
+        assert a.stub.PushData(pb.PushDataRequest(
+            data=b'z' * 1000, data_id=data_id, next_server=chain[0],
+            remaining_chain=chain)).pipeline_complete
+    push('w')
+    assert a.stub.WriteChunk(pb.WriteChunkRequest(
+        chunk_handle=HANDLE, lease_id='w', chunk_version=1,
+        secondary_locations=[b.location, c.location])).success
+    push('a')
+    assert a.stub.AppendChunk(pb.AppendChunkRequest(
+        chunk_handle=HANDLE, lease_id='a', data_id='a', version=1,
+        secondary_locations=chain)).success
+    assert [list(s.core.cached_data) for s in servers] == [[], [], []]
+
+    push('abandoned')
+    monkeypatch.setattr(CS, 'PUSHED_DATA_TTL', 0)
+    push('next')
+    assert [list(s.core.cached_data) for s in servers] == [['next']] * 3
 
 
 # ------------------------------------------------------------- full chunks

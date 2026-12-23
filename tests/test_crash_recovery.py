@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end crash tests against a real cluster.
 
-The unit tests in test_recovery.py drive the master object directly, which
-proves replay is correct but not that the fsync actually happens before the
-client is told "yes". These tests run real processes and SIGKILL them, which
-is the only way to tell the difference.
+The unit tests in test_recovery.py drive the master object directly. These run
+real processes and SIGKILL them, so recovery starts from what a dead process
+left behind. They cannot show that fsync was called, because the page cache
+survives SIGKILL; test_oplog.py checks that.
 
 Slow by nature (each test boots a cluster), so they are marked and skipped by
 default under `-m "not slow"`.

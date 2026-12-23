@@ -141,3 +141,30 @@ def test_a_lease_request_looks_for_the_new_leader(monkeypatch, failure):
 
     assert write_and_append(monkeypatch, [Reply()], [failure]) == [True, True]
     assert len(searches) == 2       # one for the write, one for the append
+
+
+@pytest.mark.parametrize('failure', [
+    Unavailable(), TimedOut(),
+    pb.CreateFileResponse(success=False,
+                          message='Not the leader master, please retry with the leader')])
+def test_every_metadata_call_looks_for_the_new_leader(monkeypatch, failure):
+    """A client that had talked to a leader which froze or was replaced kept
+    asking it, and every create failed from then on."""
+    class Master:
+        def CreateFile(self, request, timeout):
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+
+    class NewMaster:
+        def CreateFile(self, request, timeout):
+            return pb.CreateFileResponse(success=True)
+
+    client = make_client(monkeypatch)
+    client.current_leader = 'old'
+    monkeypatch.setattr(client, 'get_master_stub',
+                        lambda a: {'old': Master(), 'new': NewMaster()}[a])
+    monkeypatch.setattr(client, 'discover_leader',
+                        lambda **kw: setattr(client, 'current_leader', 'new') or True)
+    assert client.create_file('/f')
+    assert client.current_leader == 'new'

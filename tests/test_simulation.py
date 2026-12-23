@@ -22,7 +22,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from simulation import model  # noqa: E402
+from simulation import model, runner  # noqa: E402
 from simulation.core import Network, Simulator  # noqa: E402
 from simulation.model import LEADER, SimCluster  # noqa: E402
 from simulation.runner import (  # noqa: E402
@@ -230,6 +230,18 @@ def test_election_safety_holds_across_the_seed_corpus():
 
 
 def lease_violation(seeds):
+    """Checked alone: a run stops at its first violation, and lost writes are
+    more frequent."""
+    everything = list(runner.INVARIANTS)
+    runner.INVARIANTS[:] = [(n, f) for n, f in everything
+                            if f is a_new_lease_outranks_every_earlier_one]
+    try:
+        return first_lease_violation(seeds)
+    finally:
+        runner.INVARIANTS[:] = everything
+
+
+def first_lease_violation(seeds):
     for seed in seeds:
         report = run_seed(seed, duration=20.0, n_faults=12, n_ops=40,
                           drop_rate=0.02)

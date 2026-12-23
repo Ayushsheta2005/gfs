@@ -39,12 +39,11 @@ was away** — which is exactly the state that eager deletion gets wrong.
 ## Decision
 
 Reuse the heartbeat round trip. Each heartbeat reports the chunks the server
-holds; the master diffs that against its own map and queues anything it does
-not recognise, which covers two cases at once:
+holds; the master diffs that against its own map and queues two kinds:
 
 - the chunk belonged to a deleted file (orphan)
-- the chunk exists but this server is not a recognised location for it
-  (a stale replica, e.g. left behind after a partition)
+- the chunk exists, but this replica missed writes and is stale. It is deleted
+  only once enough up-to-date replicas exist ([ADR-011](011-mutation-order-and-fencing.md))
 
 Batches are capped at 64 handles per reply, because a server returning from a
 long outage can be holding thousands of orphans and one reply should not

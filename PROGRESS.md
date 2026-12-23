@@ -69,7 +69,7 @@ Worth being able to name these; an interviewer who reads the code will find
 them anyway.
 
 1. **The metadata path is not consensus.** No replicated log, no majority ack
-   before reply. The simulator still loses an acknowledged write on 23 of
+   before reply. The simulator still loses an acknowledged write on 155 of
    1000 fault schedules after all fixes.
 2. **Group commit is implemented but disabled**, because `commit()` runs
    under `metadata_lock` so no batch ever forms. Narrowing that lock is the

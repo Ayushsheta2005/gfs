@@ -26,6 +26,29 @@ from gfs_config import (
 PATH_SEPARATOR = '/'
 ROOT_PATH = '/'
 
+class NotTheLeader(Exception):
+    pass
+
+
+class LeaderStub:
+    """A master stub that raises when the master says it does not lead, so
+    that every operation fails over the same way."""
+
+    def __init__(self, stub):
+        self._stub = stub
+
+    def __getattr__(self, name):
+        rpc = getattr(self._stub, name)
+
+        def call(request, timeout=10.0):
+            response = rpc(request, timeout=timeout)
+            message = getattr(response, 'message', '')
+            if not getattr(response, 'success', True) and 'Not the leader' in message:
+                raise NotTheLeader(message)
+            return response
+        return call
+
+
 class MultiMasterGFSClient:
     def __init__(self, master_addresses: List[str]):
         """
@@ -261,11 +284,18 @@ class MultiMasterGFSClient:
                     self.current_leader = None
                     continue
                 
-                return operation(stub, *args, **kwargs)
+                return operation(LeaderStub(stub), *args, **kwargs)
                 
+            except NotTheLeader:
+                # Replaced, or newly elected and not ready yet.
+                self.current_leader = None
+                time.sleep(0.2 * (attempt + 1))
+                continue
             except grpc.RpcError as e:
-                error_msg = str(e)
-                if "Not the leader master" in error_msg or e.code() == grpc.StatusCode.UNAVAILABLE:
+                # A frozen leader does not answer. If it carried out the
+                # request first, trying again can report "already exists".
+                if e.code() in (grpc.StatusCode.UNAVAILABLE,
+                                grpc.StatusCode.DEADLINE_EXCEEDED):
                     print(f"⚠️  Master {self.current_leader} is not leader or unavailable, discovering new leader...")
                     self.current_leader = None
                     # Don't retry immediately, let the loop handle leader discovery
@@ -1502,20 +1532,17 @@ class MultiMasterGFSClient:
             )
         )
 
-    def _request_lease(self, chunk_handle: str):
-        """Ask the leader who the primary is; find the new leader if the one we
-        know has gone, was replaced, or does not answer."""
+    def _request_lease(self, chunk_handle: str, failed_version: int = 0,
+                       failed_servers=()):
+        """Ask the leader who the primary is. After a failed attempt, name its
+        version and the replicas that did not confirm, to get a newer lease."""
         def _request_lease_op(stub):
-            try:
-                response = stub.RequestLease(
-                    gfs_pb2.RequestLeaseRequest(
-                        chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle)),
-                    timeout=10.0)
-            except grpc.RpcError as e:
-                raise Exception(f"lease request failed: {e.code()}")
-            if not response.success and "Not the leader" in response.message:
-                raise Exception(response.message)
-            return response
+            return stub.RequestLease(
+                gfs_pb2.RequestLeaseRequest(
+                    chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
+                    failed_version=failed_version,
+                    failed_servers=failed_servers),
+                timeout=10.0)
         return self._execute_with_leader_failover(_request_lease_op)
 
     def _update_chunk_size(self, chunk_handle: str, size: int) -> bool:
@@ -1529,8 +1556,6 @@ class MultiMasterGFSClient:
                     chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
                     size=size),
                 timeout=10.0)
-            if not response.success and "Not the leader" in response.message:
-                raise Exception(response.message)     # find the leader, try again
             if not response.success:
                 self.logger.error(f"Size update of {chunk_handle} refused: {response.message}")
             return response.success
@@ -1561,10 +1586,13 @@ class MultiMasterGFSClient:
         - Steps 5-7: Handled by chunk servers (primary coordinates with secondaries)
         """
         max_retries = 3
+        failed_version, failed_servers = 0, []
         for attempt in range(max_retries):
             try:
                 # === GFS STEP 1: Request lease from master ===
-                lease_response = self._request_lease(chunk_handle)
+                lease_response = self._request_lease(
+                    chunk_handle, failed_version, failed_servers)
+                failed_servers = []
                 
                 if not lease_response.success:
                     self.logger.warning(f"Failed to get lease: {lease_response.message}")
@@ -1575,6 +1603,7 @@ class MultiMasterGFSClient:
                 primary_server = lease_response.primary_server
                 all_locations = lease_response.locations
                 chunk_version = lease_response.chunk_version  # ✅ Get version for validation
+                failed_version = chunk_version       # if this attempt fails
                 self.logger.info(f"📝 LEASE GRANTED: Primary={primary_server}, Replicas={len(all_locations)}, Version={chunk_version}")
                 
                 # === GFS STEP 3: Push data to all replicas (via pipeline) ===
@@ -1690,9 +1719,8 @@ class MultiMasterGFSClient:
                     return self._update_chunk_size(chunk_handle, offset + len(data))
                 else:
                     self.logger.error(f"❌ WRITE FAILED: Primary {primary_server} rejected write: {write_response.message}")
-                    if "No cached data found" in write_response.message:
-                        self.logger.warning(f"Cache miss detected, retrying attempt {attempt + 1}")
-                        continue
+                    failed_servers = write_response.failed_servers
+                    time.sleep(0.1 * (2 ** attempt))
             except Exception as e:
                 self.logger.error(f"❌ Write attempt {attempt + 1} failed with exception: {e}")
                 time.sleep(0.1 * (2 ** attempt))
@@ -1720,10 +1748,13 @@ class MultiMasterGFSClient:
             -2: Chunk full, should retry with next chunk
         """
         max_retries = 3
+        failed_version, failed_servers = 0, []
         for attempt in range(max_retries):
             try:
                 # === STEP 1: Request lease from master ===
-                lease_response = self._request_lease(chunk_handle)
+                lease_response = self._request_lease(
+                    chunk_handle, failed_version, failed_servers)
+                failed_servers = []
                 
                 if not lease_response.success:
                     self.logger.warning(f"Failed to get lease: {lease_response.message}")
@@ -1734,6 +1765,7 @@ class MultiMasterGFSClient:
                 primary_server = lease_response.primary_server
                 all_locations = lease_response.locations
                 chunk_version = lease_response.chunk_version
+                failed_version = chunk_version       # if this attempt fails
                 self.logger.info(f"📝 APPEND LEASE GRANTED: Primary={primary_server}, Version={chunk_version}")
                 
                 # === STEP 3: Push data to all replicas (same as write) ===
@@ -1846,7 +1878,8 @@ class MultiMasterGFSClient:
                         return -2  # Special code for chunk full
                     else:
                         self.logger.error(f"❌ APPEND FAILED: {append_response.message}")
-                        return -1
+                        failed_servers = append_response.failed_servers
+                        time.sleep(0.1 * (2 ** attempt))
                         
             except Exception as e:
                 self.logger.error(f"❌ Append attempt {attempt + 1} failed: {e}")

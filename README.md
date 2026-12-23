@@ -14,7 +14,7 @@ A course project: a Python implementation of the ideas in the [Google File Syste
 
 ## Known limitations
 
-**Acknowledged metadata can be lost on failover.** Leader election uses terms and majority votes, but there is no replicated log. A leader makes an operation durable on its own disk, replies, and pushes its state to the other masters without waiting for them. If it dies first, the operation is missing on the new leader. In particular, a leader that can reach no peer refuses write leases but still acknowledges namespace operations such as creating a file. See [ADR-007](docs/adr/007-deterministic-simulation.md). The same gap can cost data: a new leader that never heard of a chunk treats the chunk servers' copies as garbage and has them deleted.
+**Acknowledged metadata can be lost on failover.** Leader election uses terms and majority votes, but there is no replicated log. A leader makes an operation durable on its own disk, replies, and pushes its state to the other masters without waiting for them. If it dies first, the operation is missing on the new leader. A leader that is out of touch with the majority refuses changes, so this is limited to the moments around a failure. See [ADR-007](docs/adr/007-deterministic-simulation.md). The same gap can cost data: a new leader that never heard of a chunk treats the chunk servers' copies as garbage and has them deleted.
 
 Also not solved:
 
@@ -22,10 +22,11 @@ Also not solved:
 - **There is a gap after a failover.** Reads and writes fail until the chunk servers have reported to the new leader. That takes a few seconds if the old leader died, and longer if it hangs, because each chunk server first waits for its heartbeat to the old one to time out (10 s).
 - **Votes are not written to disk.** A master that restarts within a term could vote twice.
 - **Overwriting a chunk while it is being erasure-coded can lose the overwrite.** The version is not checked again before the replicas are dropped. Erasure coding is off by default. Converted files are read-only, and deleting one leaves its shards on disk.
-- **Replica lists are not cleaned up.** A dead server stays in a chunk's locations after repair, which can make later writes to that chunk fail. A server that was away while a chunk changed is accepted back without comparing versions, so it can serve old data.
 - **Checksums are not verified on read**, so a corrupted replica is served as it is.
 - **No authentication, and chunk handles are not validated.** A crafted handle can reach files outside the storage directory. Run it only on a trusted network.
-- **A write succeeds with the primary and one of two secondaries.** The third replica is not repaired if it missed the write. See [ADR-011](docs/adr/011-mutation-order-and-fencing.md).
+- **Writes to a chunk pause when one of its servers dies**, for about 10 s, until the master leaves that server out. Every replica in the lease has to confirm a write. See [ADR-011](docs/adr/011-mutation-order-and-fencing.md).
+- **Appends are at-least-once.** A record whose append was retried can appear twice, as in the paper. In the same way, a create that is retried after a timeout can report that the file already exists.
+- **An interrupted erasure-coding conversion is not finished later.** Its shards stay on disk next to the replicas.
 - **On macOS `fsync` does not flush the drive's own cache**, so "durable" there means across a process crash, not a power cut.
 
 ## Requirements

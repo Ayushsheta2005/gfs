@@ -1,6 +1,6 @@
-# ADR-011 — One mutation order per chunk, and fencing off a replaced primary
+# ADR-011 — One mutation order per chunk, and fencing off replaced primaries and stale replicas
 
-**Status:** implemented · **Code:** `chunk_server.py` (`mutating`, `check_mutation`, `check_serial`), `master.py` (`grant_lease`) · **Tests:** `tests/test_chunk_mutations.py`, `tests/test_leases.py`, `tests/test_simulation.py`
+**Status:** implemented · **Code:** `chunk_server.py` (`mutating`, `check_mutation`, `check_serial`, `read_for_clone`), `master.py` (`grant_lease`, `note_replica`) · **Tests:** `tests/test_chunk_mutations.py`, `tests/test_leases.py`, `tests/test_simulation.py`
 
 ## The problem
 
@@ -16,13 +16,20 @@ The primary gave every mutation a serial number and nothing ever looked at it.
 - **Two primaries could hold the same version.** Versions were bumped in the
   leader's memory only. After a failover or a restart the count continued from
   an old value.
+- **A replica that missed a mutation could destroy it.** The primary and one
+  secondary were enough to confirm. The other secondary could be the next
+  primary, append at its own shorter length, and overwrite the confirmed
+  record on every replica. Right after a failover, when only one server had
+  reported to the new leader, that one server confirmed writes alone.
 
 ## What the paper does
 
 §3.1: the master grants a lease to one replica, the primary, which "picks a
 serial order for all mutations to the chunk. All replicas follow this order
 when applying mutations." §4.5: whenever the master grants a new lease it
-increases the chunk version number, and the replicas record it.
+increases the chunk version number, and the replicas record it. The primary
+replies with success only if every secondary did. A replica with an older
+version than the master's is stale: it is never used and is garbage collected.
 
 ## Decision
 
@@ -34,14 +41,26 @@ increases the chunk version number, and the replicas record it.
    arrive later. Serials start from the clock, so they keep increasing when a
    primary restarts.
 3. **Every chunk server refuses a version lower than the newest it has seen,
-   and one such refusal fails the whole mutation.** Success needs the primary
-   and one of two secondaries, and any two such pairs out of three replicas
-   share a server. So once the new primary has completed one mutation, the old
-   one cannot complete any.
+   and one such refusal fails the whole mutation.** A lease needs at least two
+   of the three replicas, and every replica in it has to confirm. Any two such
+   sets share a server. So once the new primary has completed one mutation,
+   the old one cannot complete any.
 4. **Every new lease has a higher version than all earlier ones**, whichever
    leader granted them: `max(version + 1, term * 1,000,000)`, logged before
    the client hears of it. A new leader has a higher term, so its versions are
    higher even than those of leases it was never told about.
+5. **A lease is for a fixed set of replicas.** When a server dies, or the
+   client reports that a mutation failed, the next request gets a new version
+   and the replicas that are left.
+6. **A replica that was left out is recognised by its version.** Chunk servers
+   keep it on disk and report it in every heartbeat. The master lists only
+   replicas that are at the version of the newest lease it granted. A new
+   leader has granted none yet, so it goes by the highest version reported.
+   Stale replicas are deleted once three good ones exist, not before.
+7. **Copying a replica fences its source.** From the moment it is read, it
+   refuses mutations under the current lease. One that arrived later would be
+   on every replica its client knows, and missing from the copy. The client's
+   retry gets a new lease that includes the copy.
 
 Right after a failover the old and the new primary can each hold their own
 lock and forward to the other. A server waiting for the lock therefore
@@ -60,8 +79,21 @@ fails if that takes as long as the RPC timeout.
 - **Require the grant to reach a majority of masters before replying.** The
   right answer in a system with a replicated log. This one has none (ADR-007).
 
+- **Confirm with a majority and repair the rest later.** Writes would continue
+  without a pause when one replica is slow. It needs a record of which replica
+  missed what; the version only says that it missed something.
+
 ## Consequences
 
+- **A write waits when a replica dies**, until the master drops that server
+  (two missed heartbeats, 10 s) and leaves it out of the next lease. That was
+  already so, because the data is pushed to every replica first.
+- **A failed append may have been applied on some replicas.** The client
+  retries, so a record can appear twice, and replicas can differ in regions
+  that were never confirmed. This is the paper's at-least-once append.
+- **A file that is appended to without a pause can delay its own repair.** If
+  the client gets its new lease before the copy has been reported, the copy is
+  already stale and is made again.
 - **Mutations of one chunk no longer overlap.** Concurrent appends to one file
   queue behind each other and behind the slowest secondary. Eight clients
   appending to one file were slower than before in both of two comparisons on
@@ -78,9 +110,8 @@ fails if that takes as long as the RPC timeout.
 
 ### Not solved
 
-- A secondary that missed a mutation (it timed out, but the other one
-  acknowledged) stays in the location list and is not repaired. A read may
-  reach it. The paper has the client retry until all replicas agree.
-- Versions seen by a chunk server are in memory. After a restart it accepts
-  any version until the current primary writes to it.
-- A chunk being cloned for re-replication is not locked against writes.
+- The grant is not replicated before the client uses it. If the leader dies at
+  that moment, while a server with an older replica comes back and the client's
+  last write is still on its way, a new leader could accept the older replica.
+- If every replica in the newest lease is lost for good and two older ones
+  return to a new leader, it serves those, without the later writes.

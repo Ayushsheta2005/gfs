@@ -3,6 +3,7 @@
 import grpc
 from concurrent import futures
 import itertools
+import functools
 import threading
 import time
 import logging
@@ -39,7 +40,7 @@ from gfs_config import (
     REPLICATION_FACTOR,
     HEARTBEAT_INTERVAL,
     HEARTBEAT_MISS_LIMIT,
-    LEASE_TIMEOUT, LEASE_VERSIONS_PER_TERM,
+    LEASE_TIMEOUT, LEASE_VERSIONS_PER_TERM, MIN_WRITE_REPLICAS,
     ELECTION_TIMEOUT_MIN,
     ELECTION_TIMEOUT_MAX,
     MASTER_HEARTBEAT_INTERVAL,
@@ -150,6 +151,15 @@ class MultiMasterGFS:
         # nothing reaches it to say so -- so lease grants are gated on this.
         # Found necessary by the simulator (ADR-007).
         self.last_majority_ack = 0.0
+        # When a leader last sent us a heartbeat; see RequestVote.
+        self.last_leader_heartbeat = 0.0
+        # The term this node leads or last led. Not current_term, which moves
+        # on when it is replaced, possibly in the middle of an operation.
+        self.led_term = 0
+        # Per chunk, since this node became leader: the replicas in the newest
+        # lease, and the version each server reports (note_replica).
+        self.leased: Dict[str, Set[str]] = {}
+        self.replica_versions: Dict[str, Dict[str, int]] = {}
         self.peer_acks: Dict[str, float] = {}
 
         # Election timing
@@ -391,9 +401,15 @@ class MultiMasterGFS:
             self.catching_up_in_term = term      # see is_leader()
             self.state = MasterState.LEADER
             self.leader_id = self.master_id
-            # Winning an election means majority contact as of now.
-            self.last_majority_ack = time.time()
+            # The votes are no promise to ignore other candidates; answers to
+            # our heartbeats are. Serve once a majority has sent those.
+            self.last_majority_ack = 0.0
+            self.led_term = term
             self.peer_acks = {}
+            # What an earlier leader, or this node earlier on, knew about the
+            # replicas may be out of date.
+            self.leased = {}
+            self.replica_versions = {}
 
             self.logger.info(f"Became leader for term {self.current_term}")
 
@@ -487,11 +503,14 @@ class MultiMasterGFS:
         if self.state != MasterState.LEADER:
             return
             
+        # Fixed here: by the time a thread runs, this node may have stepped down
+        # and be in its successor's term.
+        term = self.current_term
         for peer_id in self.peers:
             threading.Thread(target=self._send_heartbeat_to_peer, 
-                           args=(peer_id,), daemon=True).start()
+                           args=(peer_id, term), daemon=True).start()
 
-    def _send_heartbeat_to_peer(self, peer_id: str):
+    def _send_heartbeat_to_peer(self, peer_id: str, term: int):
         """Send heartbeat to a specific peer"""
         try:
             stub = self.connect_to_peer(peer_id)
@@ -500,11 +519,12 @@ class MultiMasterGFS:
                 
             request = gfs_pb2.MasterHeartbeatRequest(
                 master_id=self.master_id,
-                term=self.current_term,
+                term=term,
                 is_primary=True,
                 metadata_version=self.metadata_version
             )
             
+            sent = time.time()
             response = stub.SendHeartbeat(request, timeout=1.0)
 
             with self.state_lock:
@@ -516,13 +536,17 @@ class MultiMasterGFS:
                     return
 
                 # A peer answered, so this node is still in contact with it.
-                if response.success and self.state == MasterState.LEADER:
-                    now = time.time()
-                    self.peer_acks[peer_id] = now
-                    fresh = sum(1 for t in self.peer_acks.values()
-                                if now - t <= LEADER_LEASE_WINDOW)
-                    if fresh + 1 > (len(self.peers) + 1) // 2:
-                        self.last_majority_ack = now
+                # Counted from when we asked: the answer may be a second old,
+                # and the peer's election timer started before it was sent.
+                if (response.success and self.state == MasterState.LEADER
+                        and term == self.current_term):
+                    self.peer_acks[peer_id] = max(sent, self.peer_acks.get(peer_id, 0))
+                    # The latest moment by which a majority, with us, had answered.
+                    needed = (len(self.peers) + 1) // 2
+                    acks = sorted(self.peer_acks.values(), reverse=True)
+                    if len(acks) >= needed:
+                        self.last_majority_ack = max(self.last_majority_ack,
+                                                     acks[needed - 1])
                     
         except Exception as e:
             self.logger.debug(f"Heartbeat to {peer_id} failed: {e}")
@@ -532,13 +556,15 @@ class MultiMasterGFS:
         if self.state != MasterState.LEADER:
             return
             
-        metadata_json = self._serialize_metadata()
+        with self.metadata_lock:
+            metadata_json = self._serialize_metadata()
+            version = self.metadata_version
         
         for peer_id in self.peers:
             threading.Thread(target=self._sync_metadata_to_peer, 
-                           args=(peer_id, metadata_json), daemon=True).start()
+                           args=(peer_id, metadata_json, version), daemon=True).start()
 
-    def _sync_metadata_to_peer(self, peer_id: str, metadata_json: str):
+    def _sync_metadata_to_peer(self, peer_id: str, metadata_json: str, version: int):
         """Sync metadata to a specific peer"""
         try:
             stub = self.connect_to_peer(peer_id)
@@ -549,7 +575,7 @@ class MultiMasterGFS:
                 master_id=self.master_id,
                 term=self.current_term,
                 metadata_json=metadata_json,
-                version=self.metadata_version
+                version=version
             )
             
             response = stub.SyncMetadata(request, timeout=5.0)
@@ -730,7 +756,10 @@ class MultiMasterGFS:
         the client. The ordering is the whole guarantee: when the client sees
         success, the record is already fsync'd.
         """
-        self.metadata_version += 1
+        # Starts from the term, like chunk versions: a deposed leader that kept
+        # counting alone must not look newer than its successor's state.
+        self.metadata_version = max(self.metadata_version + 1,
+                                    self.led_term * LEASE_VERSIONS_PER_TERM)
         if self.durable:
             self.oplog.append(op, version=self.metadata_version, **fields)
             self._maybe_checkpoint()
@@ -1070,12 +1099,17 @@ class MultiMasterGFS:
             return True      # single-master: it is trivially the majority
         return (time.time() - self.last_majority_ack) <= LEADER_LEASE_WINDOW
 
-    def grant_lease(self, chunk_handle: str) -> Optional[str]:
+    def grant_lease(self, chunk_handle: str, failed_version: int = 0,
+                    failed_servers=()) -> Optional[str]:
         """Grant lease to a chunk server for writing.
 
         A new lease carries a higher chunk version than every earlier one.
         That is what stops a replaced primary: the chunk servers refuse a
         version lower than the newest they have seen. See ADR-011.
+
+        A lease is for a fixed set of replicas, all of which confirm every
+        mutation. When the set changes there is a new lease, so a replica
+        that was left out can be recognised by its older version.
         """
         with self.metadata_lock:
             if chunk_handle not in self.chunks:
@@ -1090,29 +1124,35 @@ class MultiMasterGFS:
                 
             chunk = self.chunks[chunk_handle]
             
-            # Check if current lease is still valid
-            if chunk.primary and time.time() < chunk.lease_expiry:
-                return chunk.primary
-            
             # Select new primary from available replicas
             available_servers = [
                 server_id for server_id in chunk.locations
                 if server_id in self.chunk_servers and
                 time.time() - self.chunk_servers[server_id].last_heartbeat < HEARTBEAT_INTERVAL * 2
+                and f'{self.chunk_servers[server_id].address}:'
+                    f'{self.chunk_servers[server_id].port}' not in failed_servers
             ]
             
-            if not available_servers:
+            if len(available_servers) < MIN_WRITE_REPLICAS:
                 return None
             
-            # Grant lease to server with most available space
-            primary = max(available_servers, 
-                         key=lambda s: self.chunk_servers[s].available_space)
+            primary = chunk.primary
+            if (primary not in available_servers or time.time() >= chunk.lease_expiry
+                    or chunk_handle not in self.leased):
+                # Grant lease to server with most available space
+                primary = max(available_servers, 
+                             key=lambda s: self.chunk_servers[s].available_space)
+            elif (self.leased[chunk_handle] == set(available_servers)
+                    and chunk.version > failed_version):
+                return primary      # the current lease still holds
             
             # Counting on from the version we know is not enough: a previous
             # leader may have granted leases it never told us about. Our term
             # is higher than its term, so start from that.
             chunk.version = max(chunk.version + 1,
-                                self.current_term * LEASE_VERSIONS_PER_TERM)
+                                self.led_term * LEASE_VERSIONS_PER_TERM)
+            chunk.locations = set(available_servers)
+            self.leased[chunk_handle] = set(available_servers)
             chunk.primary = primary
             chunk.lease_expiry = time.time() + LEASE_TIMEOUT
             # A granted lease means a write is coming, so treat the chunk as
@@ -1126,6 +1166,42 @@ class MultiMasterGFS:
             
             self.logger.info(f"Granted lease for chunk {chunk_handle} to {primary} , version = {chunk.version}")
             return primary
+
+    def note_replica(self, handle: str, server_id: str, version: int):
+        """A server reports a replica. Only one that missed nothing becomes a
+        location, because any location can be read and can become primary.
+
+        Once this leader has granted a lease, a replica outside it has to be
+        at least at that version. Before that, the leader cannot know who was
+        in the last lease, so the highest version reported decides.
+        """
+        chunk = self.chunks[handle]
+        versions = self.replica_versions.setdefault(handle, {})
+        versions[server_id] = version
+        if handle in self.leased:
+            if server_id in chunk.locations:
+                return
+            if version >= chunk.version:
+                chunk.locations.add(server_id)
+        else:
+            chunk.locations.add(server_id)
+            newest = max(versions.get(s, 0) for s in chunk.locations)
+            chunk.locations = {s for s in chunk.locations
+                               if versions.get(s, 0) == newest}
+
+        if server_id in chunk.locations:
+            self.replication.note_replica_present(handle, server_id)
+        elif len(chunk.locations & self.live_chunk_servers()) >= REPLICATION_FACTOR:
+            # Not before: until then it may be the best copy left.
+            self.replication.delete_stale(handle, server_id)
+
+    def clone_version(self, chunk_handle: str) -> int:
+        """The version a new copy gets, so that note_replica accepts it."""
+        if chunk_handle in self.leased:
+            return self.chunks[chunk_handle].version
+        versions = self.replica_versions.get(chunk_handle, {})
+        return max((versions.get(s, 0) for s in self.chunks[chunk_handle].locations),
+                   default=0)
 
     def background_tasks(self):
         """Background tasks for garbage collection and replication monitoring"""
@@ -1637,25 +1713,32 @@ class MultiMasterGFS:
                             created_time=root_metadata.created_time, parent_dir=None)
                 self.logger.info("Created root directory metadata")
 
+def leader_only(response_type):
+    """For RPCs that change metadata: only a leader in touch with a majority
+    may carry them out. One that is not may have been replaced already, and
+    what it confirmed would be thrown away."""
+    def decorate(handler):
+        @functools.wraps(handler)
+        def checked(self, request, context):
+            refusal = response_type(
+                success=False,
+                message="Not the leader master, please retry with the leader")
+            if not (self.master.is_leader() and self.master.has_leader_lease()):
+                return refusal
+            response = handler(self, request, context)
+            # Again: it may have been replaced while waiting for a lock.
+            return response if self.master.is_leader() else refusal
+        return checked
+    return decorate
+
+
 class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
     def __init__(self, master: MultiMasterGFS):
         self.master = master
 
-    def _ensure_leader(self):
-        """Ensure this master is the leader before processing requests"""
-        if not self.master.is_leader():
-            raise grpc.RpcError("Not the leader master")
-
+    @leader_only(gfs_pb2.CreateFileResponse)
     def CreateFile(self, request, context):
         """Create a new file in the file system"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.CreateFileResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-            
         filename = request.filename
         
         # Validate and normalize the path
@@ -1712,16 +1795,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 message=f"File {normalized_path} created successfully"
             )
 
+    @leader_only(gfs_pb2.DeleteFileResponse)
     def DeleteFile(self, request, context):
         """Delete a file from the file system"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.DeleteFileResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-            
         filename = request.filename
         
         # Validate and normalize the path
@@ -1880,16 +1956,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                                       port=servers[s].port)
                 for s in self.master.chunks[chunk_handle].locations if s in servers]
 
+    @leader_only(gfs_pb2.AllocateChunkResponse)
     def AllocateChunk(self, request, context):
         """Allocate a new chunk for a file"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.AllocateChunkResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-            
         filename = request.filename
         chunk_index = request.chunk_index
         
@@ -2031,7 +2100,8 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
 
         server_id = request.server_id
         server_address = request.server_address
-        chunks = set(chunk.handle for chunk in request.chunks)
+        versions = {chunk.handle: chunk.version for chunk in request.chunks}
+        chunks = set(versions)
         total_chunks = request.total_chunks
         available_space = request.available_space
         port = request.port
@@ -2099,9 +2169,7 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                     self.master.replication._pending_deletes.setdefault(
                         server_id, set()).add(handle)
                 elif chunk is not None:
-                    if server_id not in chunk.locations:
-                        chunk.locations.add(server_id)
-                        self.master.replication.note_replica_present(handle, server_id)
+                    self.master.note_replica(handle, server_id, versions[handle])
 
             # A server that stops reporting a chunk no longer has it -- unless
             # the chunk was allocated or written moments ago. It only reaches
@@ -2127,6 +2195,8 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
             # ---- hand out clone work (ADR-003) ----
             tasks = self.master.replication.tasks_for(
                 server_id, self.master.chunks, self.master.chunk_servers)
+            for t in tasks:
+                t['chunk_version'] = self.master.clone_version(t['chunk_handle'])
 
             # ---- hand out erasure-coding work (ADR-005) ----
             ec_encodes, ec_repairs, shard_deletes = [], [], []
@@ -2286,16 +2356,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                         message="No leader currently elected, election in progress"
                     )
 
+    @leader_only(gfs_pb2.CreateDirectoryResponse)
     def CreateDirectory(self, request, context):
         """Create a new directory"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.CreateDirectoryResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-            
         directory_path = request.directory_path
         
         # Validate and normalize the path
@@ -2317,17 +2380,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 message=f"Failed to create directory {normalized_path} (may already exist)"
             )
 
+    @leader_only(gfs_pb2.DeleteDirectoryResponse)
     def DeleteDirectory(self, request, context):
         """Delete a directory"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.DeleteDirectoryResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader",
-                items_deleted=0
-            )
-            
         directory_path = request.directory_path
         recursive = request.recursive
         
@@ -2424,16 +2479,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 message=f"Found {len(entries)} items in filesystem"
             )
 
+    @leader_only(gfs_pb2.CreateFileResponse)
     def MoveFile(self, request, context):
         """Move/rename a file or directory"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.CreateFileResponse(  # Reusing CreateFileResponse for now
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-        
         # For now, we'll use the filename field for source and a custom approach for destination
         # This would ideally need a new RPC message type
         source_path = request.filename
@@ -2445,16 +2493,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
             message="Move operation not yet supported via RPC. Use delete + create as workaround."
         )
 
+    @leader_only(gfs_pb2.UpdateFileSizeResponse)
     def UpdateFileSize(self, request, context):
         """Update file size after a successful write operation"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.UpdateFileSizeResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-            
         filename = request.filename
         new_size = request.new_size
         offset = request.offset
@@ -2547,16 +2588,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 cs.alive = sid in live
             return resp
 
+    @leader_only(gfs_pb2.RequestLeaseResponse)
     def RequestLease(self, request, context):
         """Grant write lease for a chunk"""
-        try:
-            self._ensure_leader()   
-        except grpc.RpcError:
-            return gfs_pb2.RequestLeaseResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-        
         chunk_handle = request.chunk_handle.handle
         
         with self.master.metadata_lock:
@@ -2566,11 +2600,12 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                     message=f"Chunk {chunk_handle} not found"
                 )
             
-            primary_server = self.master.grant_lease(chunk_handle)
+            primary_server = self.master.grant_lease(
+                chunk_handle, request.failed_version, set(request.failed_servers))
             if not primary_server:
                 return gfs_pb2.RequestLeaseResponse(
                     success=False,
-                    message="No available servers for lease"
+                    message="Not enough up-to-date replicas for a lease"
                 )
             
             chunk = self.master.chunks[chunk_handle]
@@ -2611,16 +2646,9 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 message="Lease granted successfully"
             )
 
+    @leader_only(gfs_pb2.UpdateChunkSizeResponse)
     def UpdateChunkSize(self, request, context):
         """Update chunk size after write operations"""
-        try:
-            self._ensure_leader()
-        except grpc.RpcError:
-            return gfs_pb2.UpdateChunkSizeResponse(
-                success=False,
-                message="Not the leader master, please retry with the leader"
-            )
-        
         chunk_handle = request.chunk_handle.handle
         new_size = request.size
         
@@ -2703,6 +2731,15 @@ class MasterElectionServiceServicer(gfs_pb2_grpc.MasterElectionServiceServicer):
         term = request.term
         
         with self.master.state_lock:
+            # A leader that this node has just heard from counts on it for its
+            # lease, so do not help replace it, and do not take the new term.
+            if (self.master.leader_id not in (None, candidate_id, self.master.master_id)
+                    and time.time() - self.master.last_leader_heartbeat
+                        < ELECTION_TIMEOUT_MIN / 1000.0):
+                return gfs_pb2.ElectionResponse(
+                    voter_id=self.master.master_id,
+                    term=self.master.current_term, vote_granted=False)
+
             # Update term if newer
             if term > self.master.current_term:
                 self.master.current_term = term
@@ -2749,6 +2786,7 @@ class MasterElectionServiceServicer(gfs_pb2_grpc.MasterElectionServiceServicer):
                 self.master.state = MasterState.FOLLOWER
                 self.master.leader_id = leader_id
                 self.master.last_heartbeat_time = time.time()
+                self.master.last_leader_heartbeat = time.time()
                 acknowledge = True
                 
                 # FIXED: Also switch to normal timeout on successful heartbeat

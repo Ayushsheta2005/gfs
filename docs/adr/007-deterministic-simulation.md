@@ -122,9 +122,12 @@ This is issue (1) from `issues.txt`, with a reproducer.
 
 **Fix:** leader leases. A leader may grant a write lease only if a majority
 confirmed its leadership within `LEADER_LEASE_WINDOW` (400 ms), comfortably
-below the 800 ms minimum election timeout — so a partitioned leader stops
-granting strictly before a replacement can be elected. Implemented in
-`master.has_leader_lease()` and gated in `grant_lease()`.
+below the 800 ms minimum election timeout. Implemented in
+`master.has_leader_lease()` and gated in `grant_lease()`. For this to hold, a
+peer that has heard its leader within the last 800 ms must refuse to vote for
+anyone else, and the 400 ms must count from when the heartbeat was sent, not
+from when the answer arrived. Neither was so at first. There is still a gap:
+a peer that restarts forgets that it heard the leader. Versions cover it.
 
 ### 2. Acknowledged writes lost across failover (durability)
 
@@ -136,7 +139,8 @@ serve a namespace missing them.
 **This is not a bug so much as the absence of consensus**, which the README
 obscured by calling the design "Raft-like". There is no replicated log and no
 majority ack before replying, so this outcome is a direct consequence of the
-architecture.
+architecture. (The figure is from an earlier model that was too kind; see
+"Measured".)
 
 **Partial fix:** catch-up on promotion. A new leader probes every reachable
 peer's `metadata_version` and pulls the newest before serving
@@ -146,6 +150,14 @@ It narrows the window; it does **not** close it. A write acknowledged by the
 old leader alone, which no surviving peer ever received, is still gone. Only
 majority-ack-before-reply fixes that, and that means a genuine replicated
 log. The residual rate is measured below rather than hidden.
+
+Two related fixes were found in review, not by the simulator:
+
+- `metadata_version` now starts from the term, like chunk versions. As a plain
+  counter it let a deposed leader that had logged more operations alone look
+  newer than its successor and refuse its updates.
+- A leader that is not in touch with a majority now refuses every metadata
+  change, not only leases.
 
 ### 3. A new leader reused lease versions (safety)
 
@@ -171,24 +183,28 @@ always outranks the older.
 
 ## Measured
 
-Violations in 1000 seeds × 20 virtual seconds
-(`python -m simulation.runner --seeds 1000 --duration 20 --no-shrink`). A run stops at its first
-violation, so the columns compete: a run that fails on a lease is not counted
-under durability.
+Runs that break each invariant, out of 1000 seeds × 20 virtual seconds
+(`python -m simulation.table`). Each invariant is checked in separate runs,
+because a run stops at its first violation.
 
-| Configuration | Clean | durability | lease version |
-|---|---|---|---|
-| no fixes | 458 | 44 | 498 |
-| catch-up + leader lease | 503 | 8 | 489 |
-| catch-up + term in version | 929 | 22 | 49 |
-| leader lease + term in version | 938 | 62 | **0** |
-| all three | **977** | 23 | **0** |
+| Configuration | acknowledged write lost | lease versions out of order |
+|---|---|---|
+| none of the three rules | 464 | 534 |
+| without catch-up | 411 | 0 |
+| without the leader lease | 171 | 52 |
+| without the term in lease versions | 155 | 489 |
+| all three | **155** | **0** |
 
-Both lease rules are needed: without the leader lease, a deposed leader still
-hands out leases that its successor's have already outranked. Comparing the
-last two rows, catch-up cuts durability violations from 62 to 23. Those 23 are
-the no-consensus case, and stay until the metadata path becomes a real
-replicated log.
+Both lease rules are needed, and catch-up cuts lost writes from 411 to 155.
+Those 155 stay until the metadata path becomes a real replicated log: the
+write was in the old leader's log, and neither the new leader nor any peer it
+could reach had received it. The fault schedules are much harsher than real
+life, about 12 faults in 20 seconds, so this is not a failure rate.
+
+An earlier version of this table said 23. That model copied each write to all
+running masters at once, even across a partition, and merged the states of all
+peers on promotion. `master.py` does neither. The lesson is the one stated at
+the top: a simulator only tests the model.
 
 `at_most_one_leader_per_term` and `term_never_decreases` never fired, before
 or after. That says less than it seems to: the model keeps a node's vote

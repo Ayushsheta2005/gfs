@@ -20,6 +20,7 @@ mid-write leaves a short read or a bad CRC; recovery truncates there and keeps
 everything before it, rather than refusing to start. See ADR-001.
 """
 
+import errno
 import json
 import os
 import struct
@@ -98,6 +99,7 @@ class OperationLog:
         self._queued_seq = 0       # records written to the file object
         self._commit_cv = threading.Condition(self._lock)
         self._committing = False
+        self._failed = False       # an fsync failed; nothing more is accepted
 
         self.records_since_checkpoint = self._count_records()
 
@@ -119,7 +121,7 @@ class OperationLog:
         frame = _HEADER.pack(len(payload), zlib.crc32(payload) & 0xFFFFFFFF) + payload
 
         with self._lock:
-            self._f.write(frame)
+            self._write(frame)
             self._queued_seq += 1
             seq = self._queued_seq
             self.records_since_checkpoint += 1
@@ -128,10 +130,26 @@ class OperationLog:
             self._await_durable(seq)
         return seq
 
+    def _write(self, frame: bytes):
+        """Write a whole frame or none of it. A full disk can take part of
+        one, and whatever is logged after that would be unreadable."""
+        if self._failed:
+            raise OSError('operation log failed earlier; restart to recover')
+        end = os.fstat(self._f.fileno()).st_size
+        try:
+            written = self._f.write(frame)
+            if written != len(frame):
+                raise OSError(errno.ENOSPC, f'short write: {written} of {len(frame)} bytes')
+        except OSError:
+            self._f.truncate(end)
+            raise
+
     def _await_durable(self, seq: int):
         """Called with the lock held. Either performs the group's fsync or
         waits for whoever is already doing one to cover this record."""
         while self._durable_seq < seq:
+            if self._failed:
+                raise OSError('operation log could not be flushed')
             if self._committing:
                 # Someone else is mid-fsync. Their flush may or may not cover
                 # us depending on when we wrote, so just wait and re-check.
@@ -152,6 +170,11 @@ class OperationLog:
                 os.fsync(self._f.fileno())
                 self._durable_seq = batch_through
                 self.stats['fsyncs'] += 1
+            except OSError:
+                # What reached the disk is unknown now, and a second fsync
+                # may claim success without writing it.
+                self._failed = True
+                raise
             finally:
                 self._committing = False
                 self._commit_cv.notify_all()

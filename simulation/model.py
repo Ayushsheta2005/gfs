@@ -27,7 +27,8 @@ from typing import Dict, List, Optional, Set
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gfs_config import (  # noqa: E402
-    LEADER_LEASE_WINDOW, LEASE_TIMEOUT, LEASE_VERSIONS_PER_TERM)
+    LEADER_LEASE_WINDOW, LEASE_TIMEOUT, LEASE_VERSIONS_PER_TERM,
+    REPLICATION_SCAN_INTERVAL)
 from simulation.core import Network, Simulator  # noqa: E402
 
 
@@ -82,11 +83,14 @@ class SimMaster:
         self.chunk_servers: Dict[str, float] = {}     # id -> last heartbeat
         self.leases: Dict[str, dict] = {}             # chunk -> lease
         self.versions: Dict[str, int] = {}            # chunk -> lease version
-        self.committed: Set[str] = set()              # acknowledged writes
+        # This master's metadata: the writes in it, and its version.
+        self.committed: Set[str] = set()
+        self.metadata_version = 0
+        self.last_leader_heartbeat = float('-inf')
+        self.last_sync = 0.0
 
-        # Populated by SimCluster so catch-up can read peer state directly.
-        # A real master does this over SyncMetadata RPCs; modelling the wire
-        # format would add nothing to what is being tested here.
+        # Populated by SimCluster so that a new leader can read the state of
+        # the peers it can reach. In master.py that takes two RPCs.
         self.cluster_peers: Optional[Dict[str, 'SimMaster']] = None
 
         net.register(node_id, self.on_message)
@@ -104,6 +108,8 @@ class SimMaster:
             return
         if self.state == LEADER:
             self.send_heartbeats()
+            if self.sim.clock.now - self.last_sync >= REPLICATION_SCAN_INTERVAL:
+                self.sync_metadata()
             return
         if self.sim.clock.now - self.last_heard >= self.election_timeout:
             self.start_election()
@@ -137,33 +143,26 @@ class SimMaster:
             return
         self.state = LEADER
         self.leader_id = self.id
-        # A fresh leader just won a majority of votes, so it has majority
-        # contact as of now.
-        self.last_majority_ack = self.sim.clock.now
+        # No lease until a majority has answered a heartbeat, as in master.py.
+        self.last_majority_ack = float('-inf')
         self.recent_acks = {}
 
         if self.CATCH_UP_ON_PROMOTION:
             # Found by the simulator (ADR-007): a master that was down or
             # partitioned while writes were acknowledged could win the next
-            # election and serve state missing them. Pull from every
-            # reachable peer before serving.
+            # election and serve state missing them. Adopt the newest state
+            # among the reachable peers, whole: states are not merged.
             #
-            # This narrows the window; it does not close it. A write
-            # acknowledged by the old leader alone, which no surviving peer
-            # ever saw, is still gone -- only majority-ack-before-reply
-            # fixes that, and that means a real replicated log.
-            gained = 0
-            for peer_id in self.peers:
-                peer = self.cluster_peers.get(peer_id) if self.cluster_peers else None
-                if peer is None or not self.net.reachable(self.id, peer_id):
-                    continue
-                missing = peer.committed - self.committed
-                if missing:
-                    self.committed |= missing
-                    gained += len(missing)
-            if gained:
-                self.sim.record(
-                    f'{self.id} caught up {gained} write(s) before serving')
+            # This narrows the window; it does not close it. A write that no
+            # reachable peer has is still gone -- only majority-ack-before-
+            # reply fixes that, and that means a real replicated log.
+            reachable = [self.cluster_peers[p] for p in self.peers
+                         if self.cluster_peers and self.net.reachable(self.id, p)]
+            newest = max(reachable, key=lambda m: m.metadata_version, default=self)
+            if newest.metadata_version > self.metadata_version:
+                self.committed = set(newest.committed)
+                self.metadata_version = newest.metadata_version
+                self.sim.record(f'{self.id} caught up from {newest.id}')
 
         self.sim.record(f'{self.id} BECOMES LEADER term={self.term}')
         self.send_heartbeats()
@@ -171,11 +170,36 @@ class SimMaster:
     def send_heartbeats(self):
         for peer in self.peers:
             self.net.send(self.id, peer,
-                          Msg('AppendEntries', self.term, self.id))
+                          Msg('AppendEntries', self.term, self.id,
+                              {'sent': self.sim.clock.now}))
+
+    def commit(self, op_id: str):
+        """Log a write, then push the whole state to the peers without
+        waiting for them, like commit() in master.py."""
+        version = self.metadata_version + 1
+        if self.TERM_IN_METADATA_VERSION:
+            version = max(version, self.term * LEASE_VERSIONS_PER_TERM)
+        self.metadata_version = version
+        self.committed.add(op_id)
+        self.sync_metadata()
+
+    def sync_metadata(self):
+        self.last_sync = self.sim.clock.now
+        for peer in self.peers:
+            self.net.send(self.id, peer,
+                          Msg('SyncMetadata', self.term, self.id,
+                              {'committed': set(self.committed),
+                               'version': self.metadata_version}))
 
     # ---------------------------------------------------------- messages
     def on_message(self, src: str, msg: Msg):
         if not self.running:
+            return
+
+        # A leader just heard from counts on this node not to help replace it.
+        if (msg.kind == 'RequestVote'
+                and self.leader_id not in (None, src, self.id)
+                and self.sim.clock.now - self.last_leader_heartbeat < self.election_min):
             return
 
         # Any message from a higher term means this node is stale.
@@ -184,6 +208,7 @@ class SimMaster:
             self.state = FOLLOWER
             self.voted_for = None
             self.votes = set()
+            self.leader_id = None
 
         if msg.kind == 'RequestVote':
             self._on_request_vote(src, msg)
@@ -193,6 +218,8 @@ class SimMaster:
             self._on_append_entries(src, msg)
         elif msg.kind == 'AppendEntriesAck':
             self._on_append_ack(src, msg)
+        elif msg.kind == 'SyncMetadata':
+            self._on_sync_metadata(src, msg)
         elif msg.kind == 'ChunkHeartbeat':
             self._on_chunk_heartbeat(src, msg)
 
@@ -217,20 +244,26 @@ class SimMaster:
             self.state = FOLLOWER
             self.leader_id = src
             self.last_heard = self.sim.clock.now
+            self.last_leader_heartbeat = self.sim.clock.now
             self.net.send(self.id, src,
-                          Msg('AppendEntriesAck', self.term, self.id))
+                          Msg('AppendEntriesAck', self.term, self.id,
+                              {'sent': msg.payload['sent']}))
+
+    def _on_sync_metadata(self, src, msg):
+        if (msg.term == self.term and src == self.leader_id
+                and msg.payload['version'] >= self.metadata_version):
+            self.committed = set(msg.payload['committed'])
+            self.metadata_version = msg.payload['version']
 
     def _on_append_ack(self, src, msg):
         if self.state != LEADER or msg.term != self.term:
             return
-        now = self.sim.clock.now
-        self.recent_acks[src] = now
-        # A majority includes this node itself, so it needs acks from
-        # ceil(n/2) peers out of n total.
-        fresh = sum(1 for t in self.recent_acks.values()
-                    if now - t <= LEADER_LEASE_WINDOW)
-        if fresh + 1 > (len(self.peers) + 1) // 2:
-            self.last_majority_ack = now
+        # Counted from when the heartbeat was sent.
+        self.recent_acks[src] = max(msg.payload['sent'], self.recent_acks.get(src, 0))
+        needed = (len(self.peers) + 1) // 2      # with this node: a majority
+        acks = sorted(self.recent_acks.values(), reverse=True)
+        if len(acks) >= needed:
+            self.last_majority_ack = max(self.last_majority_ack, acks[needed - 1])
 
     def _on_chunk_heartbeat(self, src, msg):
         self.chunk_servers[src] = self.sim.clock.now
@@ -248,6 +281,9 @@ class SimMaster:
     # The flags exist so that tests can show each rule is needed.
     ENFORCE_LEADER_LEASE = True
     TERM_IN_LEASE_VERSION = True
+    # Without it, a deposed leader that logged more operations alone looks
+    # newer than its successor.
+    TERM_IN_METADATA_VERSION = True
 
     def grant_lease(self, chunk: str, holder: str) -> bool:
         """Name a primary for a chunk, or confirm the one it has."""

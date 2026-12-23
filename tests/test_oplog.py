@@ -6,6 +6,7 @@ append, a corrupt checkpoint, concurrent appenders sharing an fsync. Those are
 what the framing and the atomic rename exist for, so those are what get tested.
 """
 
+import errno
 import json
 import os
 import struct
@@ -72,13 +73,60 @@ def test_data_survives_reopen(logpath):
     assert names == ['/first', '/second']
 
 
-def test_fsync_happens_before_append_returns(logpath):
-    """The guarantee the whole design rests on: once append() returns, a
-    separate reader opening the file sees the record. If this regresses,
-    'zero acknowledged-write loss' becomes false."""
+def test_fsync_happens_before_append_returns(logpath, monkeypatch):
+    """The guarantee the whole design rests on. Reading the file back, or
+    killing the process, cannot show this: the page cache survives both."""
+    synced = []
+
+    def fsync(fd, real=os.fsync):
+        real(fd)
+        synced.append(os.fstat(fd).st_size)
+    monkeypatch.setattr(os, 'fsync', fsync)
     log = OperationLog(logpath, group_commit_ms=0)
     log.append(OP_CREATE_FILE, filename='/durable')
-    assert [r['filename'] for r in OperationLog(logpath).replay()] == ['/durable']
+    assert synced == [os.path.getsize(logpath)]
+    log.close()
+
+
+class ShortWrites:
+    """A file on a disk that has room for only the first bytes of a write."""
+
+    def __init__(self, f):
+        self._f = f
+
+    def write(self, data):
+        return self._f.write(data[:10])
+
+    def __getattr__(self, name):
+        return getattr(self._f, name)
+
+
+def test_a_full_disk_confirms_nothing_and_leaves_the_log_readable(logpath):
+    """write() reports a short write in its return value only. It used to be
+    ignored: the record was confirmed, and the next one made the log unreadable."""
+    log = OperationLog(logpath, group_commit_ms=0)
+    log.append(OP_CREATE_FILE, filename='/a')
+    good, log._f = log._f, ShortWrites(log._f)
+    with pytest.raises(OSError) as e:
+        log.append(OP_CREATE_FILE, filename='/b')
+    assert e.value.errno == errno.ENOSPC
+    log._f = good                                # space was freed
+    log.append(OP_CREATE_FILE, filename='/c')
+    assert [r['filename'] for r in log.replay()] == ['/a', '/c']
+    log.close()
+
+
+def test_nothing_is_accepted_after_a_failed_fsync(logpath, monkeypatch):
+    log = OperationLog(logpath, group_commit_ms=0)
+
+    def broken(fd):
+        raise OSError(errno.EIO, 'disk error')
+    with monkeypatch.context() as disk:
+        disk.setattr(os, 'fsync', broken)
+        with pytest.raises(OSError):
+            log.append(OP_CREATE_FILE, filename='/a')
+    with pytest.raises(OSError):
+        log.append(OP_CREATE_FILE, filename='/b')
     log.close()
 
 

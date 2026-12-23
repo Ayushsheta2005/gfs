@@ -5,6 +5,8 @@ package gfs;
 // Common data structures
 message ChunkHandle {
   string handle = 1;
+  // In heartbeats: the version of the replica this server holds (ADR-011).
+  int64 version = 2;
 }
 
 message ChunkLocation {
@@ -398,17 +400,22 @@ message WriteChunkRequest {
   string lease_id = 4;
   repeated ChunkLocation secondary_locations = 5;
   int64 chunk_version = 6;
+  string data_id = 7;  // the pushed copy a secondary can drop
 }
 
 message WriteChunkResponse {
   bool success = 1;
   string message = 2;
+  repeated string failed_servers = 3;  // host:port of secondaries that did not confirm
 }
 
 message ReadChunkRequest {
   ChunkHandle chunk_handle = 1;
   int64 offset = 2;
   int64 length = 3;
+  // Set by a server copying the replica: from now on, refuse mutations of
+  // this version or older, so that the copy cannot miss one (ADR-011).
+  int64 fence_version = 4;
 }
 
 message ReadChunkResponse {
@@ -430,6 +437,7 @@ message AppendChunkResponse {
   bool success = 1;
   int64 offset = 2;
   string message = 3;
+  repeated string failed_servers = 4;  // host:port of secondaries that did not confirm
 }
 
 message GetChunkChecksumRequest {
@@ -445,6 +453,11 @@ message GetChunkChecksumResponse {
 // Lease management messages
 message RequestLeaseRequest {
   ChunkHandle chunk_handle = 1;
+  // After a failed mutation: the version it used, and the replicas
+  // (host:port) that did not confirm it. The next lease has a higher version
+  // and leaves them out.
+  int64 failed_version = 2;
+  repeated string failed_servers = 3;
 }
 
 message RequestLeaseResponse {

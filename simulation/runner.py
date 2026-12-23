@@ -215,11 +215,8 @@ def drive_workload(cluster, rng, duration: float, n_ops: int):
                 if leader.grant_lease(c, h):
                     # An acknowledged write. From here on, losing it is a
                     # durability violation.
-                    leader.committed.add(oid)
+                    leader.commit(oid)
                     cluster.expected_committed.add(oid)
-                    for m in cluster.masters.values():
-                        if m.running:
-                            m.committed.add(oid)
             return run
         cluster.sim.at(at, make(chunk, holder, op_id, pick), 'client')
 

@@ -192,14 +192,18 @@ class ReplicationManager:
                     self.logger.info(f'replica of {handle} landed on {server_id}')
 
     # ---------------------------------------------------------- collection
+    def delete_stale(self, handle: str, server_id: str):
+        """Reclaim a replica that missed mutations. The master calls this only
+        once the chunk has all its replicas again (note_replica)."""
+        with self._lock:
+            self._pending_deletes.setdefault(server_id, set()).add(handle)
+            self.stats['deletes_issued'] += 1
+
     def plan_deletions(self, reported: Dict[str, Set[str]], chunks: dict) -> int:
         """Queue reclamation of chunks a server holds but the master does not.
 
-        Covers two cases at once:
-          * the chunk belongs to a deleted file -- the master dropped it from
-            its map, so the server's copy is orphaned
-          * the chunk exists but the server's copy is not a recognised
-            location, e.g. a stale replica left behind by a partition
+        These belong to deleted files: the master dropped the chunk from its
+        map, so the server's copy is orphaned.
 
         Note this is driven by what servers *report*, not by a master-side
         list. A server that was down when a file was deleted still gets the
