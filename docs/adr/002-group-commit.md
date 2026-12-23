@@ -27,13 +27,14 @@ etcd's batched WAL) has some form of it.
 ## Decision
 
 When a writer needs an fsync and nobody else is already doing one, it becomes
-the **batch leader**: it waits up to `OPLOG_GROUP_COMMIT_MS` (default 5 ms)
-*holding the log lock*, so every writer that arrives in that window queues up
-behind it, and then issues a single fsync covering all of them.
+the **batch leader**: it waits up to `OPLOG_GROUP_COMMIT_MS` (5 ms when
+measured below; now off by default) and then issues a single fsync covering
+every record written so far.
 
-Holding the lock during the wait looks wrong at first glance and is the entire
-mechanism — the point is to let writers accumulate. The window is single-digit
-milliseconds and bounded.
+The wait is a `Condition.wait()`, which releases the log lock and takes it back
+before returning. That release is the mechanism: it is what lets other writers
+append their records in the meantime. They see that a flush is in progress and
+wait for it instead of starting their own.
 
 Each writer then checks whether the flush covered its own sequence number, so
 a writer that arrived just after the batch closed waits for the next one

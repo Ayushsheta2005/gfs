@@ -140,10 +140,10 @@ class OperationLog:
 
             self._committing = True
             if self.group_commit_s:
-                # Hold the lock during the sleep on purpose: writers that
-                # arrive in this window queue up behind us and get folded into
-                # the same fsync, which is the entire point. The window is
-                # single-digit milliseconds.
+                # wait() releases the lock, and has to: that is how writers
+                # arriving in this window get to append their records. They
+                # see _committing and wait. We take the lock again before
+                # reading _queued_seq, so the fsync below covers them all.
                 self._commit_cv.wait(timeout=self.group_commit_s)
 
             batch_through = self._queued_seq
