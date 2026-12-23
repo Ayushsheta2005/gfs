@@ -15,16 +15,14 @@ A Python implementation of the ideas in the [Google File System paper](https://r
 
 ## Requirements
 
-- Python 3.9 or newer
-- `pip`
-- NumPy (used by the Reed–Solomon implementation and its tests)
+- Python 3.9 or newer (tested on macOS with 3.9.6 and 3.12.15)
 
-Install the project and test dependencies:
+Install everything, tests included:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt numpy pytest
+python -m pip install -r requirements.txt
 ```
 
 ## Run a local cluster
