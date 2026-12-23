@@ -171,7 +171,8 @@ always outranks the older.
 
 ## Measured
 
-Violations in 1000 seeds × 20 virtual seconds. A run stops at its first
+Violations in 1000 seeds × 20 virtual seconds
+(`python -m simulation.runner --seeds 1000 --duration 20 --no-shrink`). A run stops at its first
 violation, so the columns compete: a run that fails on a lease is not counted
 under durability.
 

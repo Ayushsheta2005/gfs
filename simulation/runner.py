@@ -364,7 +364,7 @@ def main():
                     print(f'      {f.describe()}')
             failures.append(report)
         elif (i - args.start + 1) % 50 == 0:
-            print(f'  {i - args.start + 1}/{args.seeds} seeds clean', flush=True)
+            print(f'  {i - args.start + 1}/{args.seeds} seeds run, {len(failures)} failed', flush=True)
 
     elapsed = time.time() - t0
     virtual = args.seeds * args.duration
