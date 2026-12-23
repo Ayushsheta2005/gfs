@@ -593,9 +593,13 @@ class MultiMasterGFS:
                     self.send_heartbeats_to_peers()
 
     def is_leader(self) -> bool:
-        """Check if this master is the current leader"""
-        with self.state_lock:
-            return self.state == MasterState.LEADER
+        """Check if this master is the current leader.
+
+        Deliberately without state_lock: callers often hold metadata_lock,
+        and SyncMetadata takes the two in the other order (state, then
+        metadata). Reading one attribute needs no lock.
+        """
+        return self.state == MasterState.LEADER
 
     def get_leader_info(self) -> Optional[Dict]:
         """Get information about the current leader"""

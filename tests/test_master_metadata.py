@@ -59,3 +59,27 @@ def test_overwriting_the_start_of_a_chunk_does_not_shrink_the_file(leader, tmp_p
     assert leader.files['/a'].size == 1000
     leader.oplog.close()
     assert make_master(tmp_path).files['/a'].size == 1000
+
+
+# ------------------------------------------------------------------- locks
+def test_a_status_request_during_a_metadata_sync_does_not_deadlock(tmp_path):
+    """A follower's SyncMetadata holds state_lock and wants metadata_lock.
+    Heartbeat, GetClusterStatus and the background loop hold metadata_lock
+    and ask is_leader(). If that asks for state_lock, neither can finish and
+    the follower never answers -- or votes -- again."""
+    m = make_master(tmp_path, peers=['127.0.0.1:1', '127.0.0.1:2'])
+    answered = threading.Event()
+
+    def holds_metadata_lock_then_asks():
+        with m.metadata_lock:
+            ready.set()
+            syncing.wait(5)
+            m.is_leader()
+            answered.set()
+
+    ready, syncing = threading.Event(), threading.Event()
+    threading.Thread(target=holds_metadata_lock_then_asks, daemon=True).start()
+    ready.wait(5)
+    with m.state_lock:              # what SyncMetadata holds at this point
+        syncing.set()
+        assert answered.wait(3), 'is_leader() blocked on state_lock'
