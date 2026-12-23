@@ -14,10 +14,11 @@ A course project: a Python implementation of the ideas in the [Google File Syste
 
 ## Known limitations
 
-**Acknowledged metadata can be lost on failover.** Leader election uses terms and majority votes, but there is no replicated log. A leader makes an operation durable on its own disk, replies, and pushes its state to the other masters without waiting for them. If it dies first, the operation is missing on the new leader. In particular, a leader that can reach no peer refuses write leases but still acknowledges namespace operations such as creating a file. See [ADR-007](docs/adr/007-deterministic-simulation.md).
+**Acknowledged metadata can be lost on failover.** Leader election uses terms and majority votes, but there is no replicated log. A leader makes an operation durable on its own disk, replies, and pushes its state to the other masters without waiting for them. If it dies first, the operation is missing on the new leader. In particular, a leader that can reach no peer refuses write leases but still acknowledges namespace operations such as creating a file. See [ADR-007](docs/adr/007-deterministic-simulation.md). The same gap can cost data: a new leader that never heard of a chunk treats the chunk servers' copies as garbage and has them deleted.
 
 Also not solved:
 
+- **Some damage to the operation log goes unnoticed.** A record whose contents changed fails its checksum and stops recovery with an error. A damaged *length* field instead looks like a write cut off by a crash, and everything after it is dropped silently. If the newest checkpoint is damaged, recovery falls back to the previous one, and the operations in between are missing.
 - **Votes are not written to disk.** A master that restarts within a term could vote twice.
 - **Overwriting a chunk while it is being erasure-coded can lose the overwrite.** The version is not checked again before the replicas are dropped. Erasure coding is off by default. Converted files are read-only, and deleting one leaves its shards on disk.
 - **Replica lists are not cleaned up.** A dead server stays in a chunk's locations after repair, which can make later writes to that chunk fail. A server that was away while a chunk changed is accepted back without comparing versions, so it can serve old data.
