@@ -188,7 +188,7 @@ message ReplicationTask {
   // The version the clone must match. A source that has fallen behind would
   // otherwise let a stale replica propagate and count toward the replication
   // factor. See ADR-003.
-  int32 chunk_version = 4;
+  int64 chunk_version = 4;
 }
 
 // Master discovery messages
@@ -242,7 +242,7 @@ message StoreShardRequest {
   ChunkHandle chunk_handle = 1;
   int32 shard_index = 2;
   bytes data = 3;
-  int32 chunk_version = 4;
+  int64 chunk_version = 4;
   int64 original_length = 5;
   int32 data_shards = 6;
   int32 parity_shards = 7;
@@ -281,7 +281,7 @@ message ECEncodeTask {
   ChunkHandle chunk_handle = 1;
   int32 data_shards = 2;
   int32 parity_shards = 3;
-  int32 chunk_version = 4;
+  int64 chunk_version = 4;
   repeated ChunkLocation shard_targets = 5;  // exactly k+m, in shard order
 }
 
@@ -397,7 +397,7 @@ message WriteChunkRequest {
   bytes data = 3;
   string lease_id = 4;
   repeated ChunkLocation secondary_locations = 5;
-  int32 chunk_version = 6;
+  int64 chunk_version = 6;
 }
 
 message WriteChunkResponse {
@@ -422,7 +422,7 @@ message AppendChunkRequest {
   bytes data = 2;
   string lease_id = 3;
   string data_id =4;
-  int32 version=5;
+  int64 version=5;
   repeated string secondary_locations = 6;
 }
 
@@ -453,7 +453,7 @@ message RequestLeaseResponse {
   repeated ChunkLocation locations = 3;
   int64 lease_expiry = 4;
   string message = 5;
-  int32 chunk_version = 6;  // ✅ Version number for stale replica detection
+  int64 chunk_version = 6;  // ✅ Version number for stale replica detection
 }
 
 message UpdateChunkSizeRequest {

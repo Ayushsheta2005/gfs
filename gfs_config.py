@@ -167,6 +167,10 @@ EC_WARM_AFTER_SECONDS = _env_float('GFS_EC_WARM_AFTER', 300.0)
 HEARTBEAT_INTERVAL = _env_float('GFS_HEARTBEAT_INTERVAL', 5.0)
 HEARTBEAT_MISS_LIMIT = _env_float('GFS_HEARTBEAT_MISS_LIMIT', 3.0)
 LEASE_TIMEOUT = _env_float('GFS_LEASE_TIMEOUT', 60.0)
+# Chunk versions granted in term t start at t * this, so a new leader's leases
+# outrank its predecessor's. One chunk gets at most one new lease per
+# LEASE_TIMEOUT, so a million covers any realistic term.
+LEASE_VERSIONS_PER_TERM = 1_000_000
 
 ELECTION_TIMEOUT_MIN = _env_int('GFS_ELECTION_TIMEOUT_MIN', 800)     # ms
 ELECTION_TIMEOUT_MAX = _env_int('GFS_ELECTION_TIMEOUT_MAX', 1600)    # ms

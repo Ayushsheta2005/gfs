@@ -39,7 +39,7 @@ from gfs_config import (
     REPLICATION_FACTOR,
     HEARTBEAT_INTERVAL,
     HEARTBEAT_MISS_LIMIT,
-    LEASE_TIMEOUT,
+    LEASE_TIMEOUT, LEASE_VERSIONS_PER_TERM,
     ELECTION_TIMEOUT_MIN,
     ELECTION_TIMEOUT_MAX,
     MASTER_HEARTBEAT_INTERVAL,
@@ -186,7 +186,6 @@ class MultiMasterGFS:
         
         # Thread safety
         self.metadata_lock = threading.RLock()
-        self.lease_lock = threading.RLock()
         self.state_lock = threading.RLock()
         
         # Lease management - critical for GFS write coordination
@@ -1054,8 +1053,13 @@ class MultiMasterGFS:
         return (time.time() - self.last_majority_ack) <= LEADER_LEASE_WINDOW
 
     def grant_lease(self, chunk_handle: str) -> Optional[str]:
-        """Grant lease to a chunk server for writing"""
-        with self.lease_lock:
+        """Grant lease to a chunk server for writing.
+
+        A new lease carries a higher chunk version than every earlier one.
+        That is what stops a replaced primary: the chunk servers refuse a
+        version lower than the newest they have seen. See ADR-009.
+        """
+        with self.metadata_lock:
             if chunk_handle not in self.chunks:
                 return None
 
@@ -1072,8 +1076,6 @@ class MultiMasterGFS:
             if chunk.primary and time.time() < chunk.lease_expiry:
                 return chunk.primary
             
-            chunk.version+=1 # this helps in detect stale state
-            
             # Select new primary from available replicas
             available_servers = [
                 server_id for server_id in chunk.locations
@@ -1088,11 +1090,21 @@ class MultiMasterGFS:
             primary = max(available_servers, 
                          key=lambda s: self.chunk_servers[s].available_space)
             
+            # Counting on from the version we know is not enough: a previous
+            # leader may have granted leases it never told us about. Our term
+            # is higher than its term, so start from that.
+            chunk.version = max(chunk.version + 1,
+                                self.current_term * LEASE_VERSIONS_PER_TERM)
             chunk.primary = primary
             chunk.lease_expiry = time.time() + LEASE_TIMEOUT
             # A granted lease means a write is coming, so treat the chunk as
             # hot now rather than after the write lands.
             chunk.last_modified = time.time()
+            
+            # Logged before the client hears of it, so that this node cannot
+            # hand out the same version again after a restart.
+            self.commit(OP_BUMP_CHUNK_VERSION, chunk_handle=chunk_handle,
+                        chunk_version=chunk.version)
             
             self.logger.info(f"Granted lease for chunk {chunk_handle} to {primary} , version = {chunk.version}")
             return primary
@@ -2526,7 +2538,7 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
         
         chunk_handle = request.chunk_handle.handle
         
-        with self.master.lease_lock:
+        with self.master.metadata_lock:
             if chunk_handle not in self.master.chunks:
                 return gfs_pb2.RequestLeaseResponse(
                     success=False,
