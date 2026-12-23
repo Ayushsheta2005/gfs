@@ -11,7 +11,8 @@ import uuid
 import shutil
 import argparse
 import socket
-from typing import Dict, Optional, List
+from contextlib import contextmanager
+from typing import Dict, Optional, List, Tuple
 from dataclasses import dataclass
 
 import gfs_pb2
@@ -34,7 +35,18 @@ class ChunkInfo:
     handle: str
     size: int
     checksum: str
+    # Newest lease version seen; anything older comes from a replaced primary.
     version: int = 1
+    # (version, serial) of the last mutation forwarded to us.
+    last_mutation: Tuple[int, int] = (0, 0)
+
+
+class MutationRefused(Exception):
+    """This mutation may not be applied. The message goes back to the caller."""
+
+
+# How a primary recognises, in a secondary's refusal, that it was replaced.
+STALE_VERSION = 'stale version'
 
 def get_local_ip():
     """Get local IP address"""
@@ -119,8 +131,11 @@ class GFSChunkServer:
         self.cached_data: Dict[str, bytes] = {}  # data_id -> data
         self.data_cache_lock = threading.RLock()
         self.primary_leases: Dict[str, float] = {}  # chunk_handle -> lease_expiry
-        self.mutation_serial = 0  # For ordering mutations
+        # Orders the mutations of this primary. Starts from the clock, not
+        # from 0, so that serials keep increasing across a restart.
+        self.mutation_serial = time.time_ns() // 1000
         self.serial_lock = threading.Lock()
+        self.mutation_locks: Dict[str, threading.Lock] = {}  # guarded by chunk_lock
         
         # Multi-master connection management
         self.current_leader_address = None
@@ -904,8 +919,8 @@ class GFSChunkServer:
         try:
             chunk_path = self.get_chunk_path(chunk_handle)
             
-            # Create empty file
-            with open(chunk_path, 'wb') as f:
+            # Create empty file ('ab': never truncate one that is there)
+            with open(chunk_path, 'ab') as f:
                 pass
             
             with self.chunk_lock:
@@ -1053,6 +1068,54 @@ class GFSChunkServer:
             self.mutation_serial += 1
             return self.mutation_serial
     
+    @contextmanager
+    def mutating(self, chunk_handle: str, version: int, context):
+        """Hold a chunk for one mutation; raise MutationRefused if it is stale.
+
+        The primary stays in here while it picks the offset, writes locally
+        and forwards, so its secondaries receive one mutation at a time, in
+        the order it chose.
+
+        Right after a lease moved, the old and the new primary can each hold
+        their own lock and forward to the other. Waiting in short steps and
+        re-checking the version breaks that tie: the old one is refused.
+        """
+        self.check_mutation(chunk_handle, version, context)
+        with self.chunk_lock:
+            lock = self.mutation_locks.setdefault(chunk_handle, threading.Lock())
+        while not lock.acquire(timeout=0.2):
+            self.check_mutation(chunk_handle, version, context)
+        try:
+            self.check_mutation(chunk_handle, version, context)
+            yield
+        finally:
+            lock.release()
+
+    def check_mutation(self, chunk_handle: str, version: int, context):
+        """The fence. The master raises the version with every new lease, so
+        the highest version seen marks the current primary."""
+        if not context.is_active():
+            # It has given up on this call and may have retried already;
+            # applying it now could undo something newer.
+            raise MutationRefused('caller stopped waiting')
+        with self.chunk_lock:
+            if chunk_handle not in self.chunks and not self.create_chunk(chunk_handle):
+                raise MutationRefused(f'Failed to create chunk {chunk_handle}')
+            info = self.chunks[chunk_handle]
+            if version < info.version:
+                raise MutationRefused(
+                    f'{STALE_VERSION} {version}: {chunk_handle} is at {info.version}')
+            info.version = version
+
+    def check_serial(self, chunk_handle: str, version: int, serial: int):
+        """On a secondary: refuse a forward that a newer one has overtaken."""
+        with self.chunk_lock:
+            info = self.chunks[chunk_handle]
+            if (version, serial) <= info.last_mutation:
+                raise MutationRefused(
+                    f'mutation {serial} arrived after {info.last_mutation[1]}')
+            info.last_mutation = (version, serial)
+
     def cache_data(self, data_id: str, data: bytes):
         """Cache data for later write operation"""
         with self.data_cache_lock:
@@ -1071,8 +1134,8 @@ class GFSChunkServer:
                 del self.cached_data[data_id]
                 
     def forward_write_to_secondary(self, secondary_address: str, secondary_port: int, 
-                                  chunk_handle: str, offset: int, data: bytes, serial: int, version: int = 0) -> bool:
-        """Forward write operation to a secondary replica"""
+                                  chunk_handle: str, offset: int, data: bytes, serial: int, version: int = 0) -> Tuple[bool, str]:
+        """Forward write operation to a secondary replica. Returns (acked, message)"""
         try:
             channel = grpc.insecure_channel(f"{secondary_address}:{secondary_port}", options=GRPC_CHANNEL_OPTIONS)
             stub = gfs_pb2_grpc.ChunkServerServiceStub(channel)
@@ -1089,10 +1152,10 @@ class GFSChunkServer:
             )
             
             channel.close()
-            return response.success
+            return response.success, response.message
         except Exception as e:
             self.logger.warning(f"Failed to forward write to {secondary_address}:{secondary_port}: {e}")
-            return False
+            return False, str(e)
         
 class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
     def __init__(self, chunk_server: GFSChunkServer):
@@ -1172,6 +1235,16 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
     #         )
 
     def WriteChunk(self, request, context):
+        """Apply one write, or refuse it (see GFSChunkServer.mutating)."""
+        try:
+            with self.chunk_server.mutating(request.chunk_handle.handle,
+                                            request.chunk_version, context):
+                return self._write_chunk(request)
+        except MutationRefused as e:
+            self.chunk_server.logger.warning(f"Write refused: {e}")
+            return gfs_pb2.WriteChunkResponse(success=False, message=str(e))
+
+    def _write_chunk(self, request):
         """Write data to a chunk (GFS Protocol Step 4-7)
         
         GFS Protocol Implementation:
@@ -1207,31 +1280,6 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
                 # This is a primary receiving write command (GFS Step 4)
                 # Data should have been pushed earlier via PushData
                 self.chunk_server.logger.info(f"PRIMARY WRITE: chunk={chunk_handle}, server={self.chunk_server.server_id}")
-                
-                # ✅ UPDATE VERSION NUMBER FIRST (Master is authoritative)
-                # When master grants a new lease, it increments version and sends it
-                # Primary must accept this new version
-                with self.chunk_server.chunk_lock:
-                    if chunk_handle in self.chunk_server.chunks:
-                        current_version = self.chunk_server.chunks[chunk_handle].version
-                        if chunk_version > 0 and current_version != chunk_version:
-                            self.chunk_server.logger.warning(f"Version update: {current_version} → {chunk_version}")
-                        # Always update to master's version (master is authoritative)
-                        self.chunk_server.chunks[chunk_handle].version = chunk_version
-                
-                # Create chunk if it doesn't exist
-                if chunk_handle not in self.chunk_server.chunks:
-                    self.chunk_server.logger.info(f"Creating missing chunk {chunk_handle} on primary {self.chunk_server.server_id}")
-                    if not self.chunk_server.create_chunk(chunk_handle):
-                        return gfs_pb2.WriteChunkResponse(
-                            success=False,
-                            message=f"Failed to create chunk {chunk_handle}"
-                        )
-                    # Set version for newly created chunk
-                    with self.chunk_server.chunk_lock:
-                        if chunk_handle in self.chunk_server.chunks:
-                            self.chunk_server.chunks[chunk_handle].version = chunk_version
-                            self.chunk_server.logger.info(f"Set version {chunk_version} for newly created chunk {chunk_handle}")
                 
                 # Extract data_id from lease_id (client should send it)
                 data_id = lease_id
@@ -1275,7 +1323,7 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
                     self.chunk_server.logger.info(f"📤 Forwarding write to {total_secondaries} secondaries with serial={serial}")
                     
                     for secondary_loc in secondary_locations:
-                        if self.chunk_server.forward_write_to_secondary(
+                        acked, message = self.chunk_server.forward_write_to_secondary(
                             secondary_loc.address, 
                             secondary_loc.port, 
                             chunk_handle, 
@@ -1283,7 +1331,12 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
                             cached_data, 
                             serial,
                             chunk_version  # ✅ Forward version to secondaries
-                        ):
+                        )
+                        if STALE_VERSION in message:
+                            # A newer primary exists. It may lack this write,
+                            # so acks from the others must not make it count.
+                            return gfs_pb2.WriteChunkResponse(success=False, message=message)
+                        if acked:
                             secondary_acks += 1
                             self.chunk_server.logger.info(f"✅ Secondary {secondary_loc.server_id} acknowledged write")
                         else:
@@ -1315,16 +1368,13 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
                         message=f"Insufficient secondary acks: {secondary_acks}/{total_secondaries} (required: {required_acks})"
                     )
                     
-            elif is_secondary_write or len(data) > 0:
+            elif is_secondary_write:
                 # This is a secondary receiving forwarded write (GFS Step 6)
                 self.chunk_server.logger.debug(f"Secondary write for chunk {chunk_handle}")
                 
-                # ✅ UPDATE VERSION ON SECONDARY
-                with self.chunk_server.chunk_lock:
-                    if chunk_handle in self.chunk_server.chunks and chunk_version > 0:
-                        self.chunk_server.chunks[chunk_handle].version = chunk_version
-                
                 # Apply the mutation in the same serial order
+                self.chunk_server.check_serial(
+                    chunk_handle, chunk_version, int(lease_id.split('_')[2]))
                 success = self.chunk_server.write_chunk_data(chunk_handle, offset, data)
                 
                 # Update chunk size
@@ -1357,6 +1407,16 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
             )
 
     def AppendChunk(self, request, context):
+        """Apply one record append, or refuse it (see GFSChunkServer.mutating)."""
+        try:
+            with self.chunk_server.mutating(request.chunk_handle.handle,
+                                            request.version, context):
+                return self._append_chunk(request)
+        except MutationRefused as e:
+            self.chunk_server.logger.warning(f"Append refused: {e}")
+            return gfs_pb2.AppendChunkResponse(success=False, offset=-1, message=str(e))
+
+    def _append_chunk(self, request):
         """Append data to a chunk (GFS Atomic Record Append - Section 3.3)
         
         GFS Record Append Protocol (follows same control flow as write):
@@ -1426,79 +1486,56 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
                     message=f"No cached data found for data_id: {data_id}"
                 )
             
-            # Validate version
-            with self.chunk_server.chunk_lock:
-                if chunk_handle in self.chunk_server.chunks:
-                    current_version = self.chunk_server.chunks[chunk_handle].version
-                    if chunk_version > 0 and current_version != chunk_version:
-                        self.chunk_server.logger.warning(f"Version update in append: {current_version} → {chunk_version}")
-                    # Always update to master's version (master is authoritative)
-                    self.chunk_server.chunks[chunk_handle].version = chunk_version
-            
-            # Create chunk if doesn't exist
-            if chunk_handle not in self.chunk_server.chunks:
-                self.chunk_server.logger.info(f"Creating chunk {chunk_handle} on primary")
-                if not self.chunk_server.create_chunk(chunk_handle):
-                    return gfs_pb2.AppendChunkResponse(
-                        success=False,
-                        offset=-1,
-                        message=f"Failed to create chunk {chunk_handle}"
-                    )
-                # Set version for newly created chunk
-                with self.chunk_server.chunk_lock:
-                    if chunk_handle in self.chunk_server.chunks:
-                        self.chunk_server.chunks[chunk_handle].version = chunk_version
-                        self.chunk_server.logger.info(f"Set version {chunk_version} for newly created chunk {chunk_handle}")
-            
-            # Get current chunk size to determine append offset
-            with self.chunk_server.chunk_lock:
-                chunk_path = self.chunk_server.get_chunk_path(chunk_handle)
-                append_offset = os.path.getsize(chunk_path)
+            # The chunk's size is the append offset. mutating() keeps it from
+            # moving; chunk_lock must not be held over the calls below.
+            chunk_path = self.chunk_server.get_chunk_path(chunk_handle)
+            append_offset = os.path.getsize(chunk_path)
                 
-                # CHECK: Would record fit? (GFS Paper Section 3.3)
-                if append_offset + len(cached_data) > CHUNK_SIZE:
-                    # Record doesn't fit - pad chunk to max size
-                    self.chunk_server.logger.warning(f"⚠️  Append would exceed chunk size (offset={append_offset}, data={len(cached_data)}, max={CHUNK_SIZE})")
-                    self.chunk_server.logger.info(f"Padding chunk {chunk_handle} to max size and telling secondaries to do same")
+            # CHECK: Would record fit? (GFS Paper Section 3.3)
+            if append_offset + len(cached_data) > CHUNK_SIZE:
+                # Record doesn't fit - pad chunk to max size
+                self.chunk_server.logger.warning(f"⚠️  Append would exceed chunk size (offset={append_offset}, data={len(cached_data)}, max={CHUNK_SIZE})")
+                self.chunk_server.logger.info(f"Padding chunk {chunk_handle} to max size and telling secondaries to do same")
                     
-                    # Pad this chunk to max size
-                    padding_size = CHUNK_SIZE - append_offset
-                    if padding_size > 0:
-                        padding = b'\x00' * padding_size
-                        self.chunk_server.write_chunk_data(chunk_handle, append_offset, padding)
+                # Pad this chunk to max size
+                padding_size = CHUNK_SIZE - append_offset
+                if padding_size > 0:
+                    padding = b'\x00' * padding_size
+                    self.chunk_server.write_chunk_data(chunk_handle, append_offset, padding)
                     
-                    # Tell secondaries to pad as well
-                    for secondary_loc in secondary_locations:
-                        try:
-                            # secondary_loc is now a string "address:port"
-                            channel = grpc.insecure_channel(secondary_loc, options=GRPC_CHANNEL_OPTIONS)
-                            stub = gfs_pb2_grpc.ChunkServerServiceStub(channel)
+                # Tell secondaries to pad as well
+                serial = self.chunk_server.get_next_serial()
+                for secondary_loc in secondary_locations:
+                    try:
+                        # secondary_loc is now a string "address:port"
+                        channel = grpc.insecure_channel(secondary_loc, options=GRPC_CHANNEL_OPTIONS)
+                        stub = gfs_pb2_grpc.ChunkServerServiceStub(channel)
                             
-                            # Send padding command
-                            stub.AppendChunk(
-                                gfs_pb2.AppendChunkRequest(
-                                    chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
-                                    data=padding if padding_size > 0 else b'',
-                                    lease_id=f"secondary_append_pad_{append_offset}",
-                                    data_id=data_id,
-                                    version=chunk_version
-                                ),
-                                timeout=10.0
-                            )
-                            channel.close()
-                            self.chunk_server.logger.info(f"✅ Told secondary {secondary_loc} to pad")
-                        except Exception as e:
-                            self.chunk_server.logger.error(f"Failed to tell secondary to pad: {e}")
+                        # Send padding command
+                        stub.AppendChunk(
+                            gfs_pb2.AppendChunkRequest(
+                                chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
+                                data=padding if padding_size > 0 else b'',
+                                lease_id=f"secondary_append_{serial}_{append_offset}_pad",
+                                data_id=data_id,
+                                version=chunk_version
+                            ),
+                            timeout=10.0
+                        )
+                        channel.close()
+                        self.chunk_server.logger.info(f"✅ Told secondary {secondary_loc} to pad")
+                    except Exception as e:
+                        self.chunk_server.logger.error(f"Failed to tell secondary to pad: {e}")
                     
-                    # Clear cached data
-                    self.chunk_server.clear_cached_data(data_id)
+                # Clear cached data
+                self.chunk_server.clear_cached_data(data_id)
                     
-                    # Return failure - client should retry with next chunk
-                    return gfs_pb2.AppendChunkResponse(
-                        success=False,
-                        offset=-1,
-                        message="Chunk full - padded to max size, retry with next chunk"
-                    )
+                # Return failure - client should retry with next chunk
+                return gfs_pb2.AppendChunkResponse(
+                    success=False,
+                    offset=-1,
+                    message="Chunk full - padded to max size, retry with next chunk"
+                )
             
             # Record FITS - proceed with append
             serial = self.chunk_server.get_next_serial()
@@ -1539,6 +1576,10 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
                         
                         channel.close()
                         
+                        if STALE_VERSION in response.message:
+                            # Replaced as primary; see _write_chunk.
+                            return gfs_pb2.AppendChunkResponse(
+                                success=False, offset=-1, message=response.message)
                         if response.success and response.offset == append_offset:
                             secondary_acks += 1
                             self.chunk_server.logger.info(f"✅ Secondary {secondary_loc} appended at offset {append_offset}")
@@ -1581,10 +1622,8 @@ class ChunkServerServiceServicer(gfs_pb2_grpc.ChunkServerServiceServicer):
             # ===== SECONDARY PROCESSING =====
             self.chunk_server.logger.info(f"SECONDARY APPEND: chunk={chunk_handle}, server={self.chunk_server.server_id}")
             
-            # Update version on secondary
-            with self.chunk_server.chunk_lock:
-                if chunk_handle in self.chunk_server.chunks and chunk_version > 0:
-                    self.chunk_server.chunks[chunk_handle].version = chunk_version
+            self.chunk_server.check_serial(
+                chunk_handle, chunk_version, int(lease_id.split('_')[2]))
             
             # Check if this is a padding command
             if "pad" in lease_id:

@@ -704,71 +704,9 @@ class MultiMasterGFSClient:
                 f"{len(collected)} shards")
         return data[offset:offset + length] if (offset or length) else data
 
-    def write_chunk_with_lease(self, chunk_handle: str, offset: int, data: bytes, locations: List[dict]) -> bool:
-        """
-        Write data to a chunk following GFS write data flow:
-        1. Client gets lease from master (primary replica)
-        2. Client pushes data to ALL replicas in any order
-        3. Client sends write request to primary
-        4. Primary forwards write request to all secondaries
-        5. Primary replies to client after all secondaries respond
-        
-        Note: This simplified version pushes data and sends write request together
-        """
-        if not locations:
-            self.logger.error(f"No locations provided for chunk {chunk_handle}")
-            return False
-
-        # In GFS, the master designates a primary replica and grants it a lease
-        # For simplicity, we assume the first location is the primary
-        primary_location = locations[0]
-        secondary_locations = locations[1:]
-
-        # Step 1 & 2: Push data to all replicas (including primary)
-        # In the real GFS, this is done in parallel and efficiently using a chain
-        successful_replicas = []
-        
-        for location in locations:
-            try:
-                stub = self.get_chunk_server_stub(location['address'], location['port'])
-                if not stub:
-                    self.logger.warning(f"Could not connect to {location['server_id']}")
-                    continue
-
-                # For now, we send write request directly to each replica
-                # In real GFS, data is pushed separately and then write command is sent
-                request = gfs_pb2.WriteChunkRequest(
-                    chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
-                    offset=offset,
-                    data=data,
-                    lease_id="temp_lease"  # TODO: Get actual lease from master
-                )
-                
-                response = stub.WriteChunk(request, timeout=30.0)
-                
-                if response.success:
-                    successful_replicas.append(location['server_id'])
-                    self.logger.debug(f"Successfully wrote to {location['server_id']}")
-                else:
-                    self.logger.warning(f"Failed to write to {location['server_id']}: {response.message}")
-                    
-            except Exception as e:
-                self.logger.warning(f"Error writing to {location['server_id']}: {e}")
-
-        # Consider write successful if we wrote to at least the majority of replicas
-        min_successful = len(locations) // 2 + 1
-        success = len(successful_replicas) >= min_successful
-        
-        if success:
-            self.logger.debug(f"Wrote {len(data)} bytes to chunk {chunk_handle} ({len(successful_replicas)}/{len(locations)} replicas)")
-        else:
-            self.logger.error(f"Write failed: only {len(successful_replicas)}/{len(locations)} replicas succeeded (needed {min_successful})")
-            
-        return success
-
     def write_chunk(self, chunk_handle: str, offset: int, data: bytes, locations: List[dict]) -> bool:
         """Legacy method - delegates to the proper lease-based write"""
-        return self.write_chunk_with_lease(chunk_handle, offset, data, locations)
+        return self._write_chunk_with_lease(chunk_handle, offset, data, locations)
 
     def append_chunk_atomic(self, chunk_handle: str, data: bytes, locations: List[dict]) -> Optional[int]:
         """
@@ -986,7 +924,7 @@ class MultiMasterGFSClient:
                 locations = self.get_chunk_locations(chunk_handle)
             
             # Write the chunk data (always at offset 0 since we're rewriting entire chunks)
-            if not self.write_chunk_with_lease(chunk_handle, 0, chunk_data, locations):
+            if not self._write_chunk_with_lease(chunk_handle, 0, chunk_data, locations):
                 self.logger.error(f"Failed to write chunk {chunk_index} of file {filename}")
                 return False
             
@@ -1124,7 +1062,7 @@ class MultiMasterGFSClient:
             chunk_data = data[current_data_offset:current_data_offset + write_length]
 
             # Use lease-based write protocol
-            if not self.write_chunk_with_lease(chunk_handle, write_offset, chunk_data, locations):
+            if not self._write_chunk_with_lease(chunk_handle, write_offset, chunk_data, locations):
                 self.logger.error(f"Failed to write chunk {chunk_index} of file {filename}")
                 return False
 
