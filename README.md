@@ -19,6 +19,7 @@ A course project: a Python implementation of the ideas in the [Google File Syste
 Also not solved:
 
 - **Some damage to the operation log goes unnoticed.** A record whose contents changed fails its checksum and stops recovery with an error. A damaged *length* field instead looks like a write cut off by a crash, and everything after it is dropped silently. If the newest checkpoint is damaged, recovery falls back to the previous one, and the operations in between are missing.
+- **There is a gap after a failover.** Reads and writes fail until the chunk servers have reported to the new leader. That takes a few seconds if the old leader died, and longer if it hangs, because each chunk server first waits for its heartbeat to the old one to time out (10 s).
 - **Votes are not written to disk.** A master that restarts within a term could vote twice.
 - **Overwriting a chunk while it is being erasure-coded can lose the overwrite.** The version is not checked again before the replicas are dropped. Erasure coding is off by default. Converted files are read-only, and deleting one leaves its shards on disk.
 - **Replica lists are not cleaned up.** A dead server stays in a chunk's locations after repair, which can make later writes to that chunk fail. A server that was away while a chunk changed is accepted back without comparing versions, so it can serve old data.

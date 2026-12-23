@@ -28,6 +28,15 @@ def cluster():
     c.destroy()
 
 
+def await_new_leader(cluster):
+    """A new leader cannot name a chunk's replicas until the chunk servers have
+    reported to it (ADR-001), so being elected is not enough."""
+    cluster.await_leader(timeout=60)
+    cluster.await_condition(
+        lambda s: s['live_chunkservers'] == 3 and s['under_replicated'] == 0,
+        timeout=60)
+
+
 def test_every_acknowledged_append_can_be_read_back(cluster):
     """Several clients append to one new file, starting together so that they
     also race to allocate its first chunk."""
@@ -70,6 +79,7 @@ def test_a_write_survives_the_leader_dying_before_the_size_update(cluster, monke
     ok = client.write_file('/f', b'payload', 0)
 
     assert killed, 'the leader was never killed'
+    await_new_leader(cluster)
     data = cluster.client().read_file('/f')
     if ok:
         assert data == b'payload'
@@ -88,7 +98,7 @@ def test_writes_continue_under_a_new_leader(cluster):
     frozen = cluster.leader()
     frozen.pause()
     try:
-        cluster.await_leader(timeout=30)
+        await_new_leader(cluster)
         after = MultiMasterGFSClient(
             [a for a in cluster.all_master_addresses if a != frozen.address])
         for name in names:
