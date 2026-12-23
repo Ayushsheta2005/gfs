@@ -17,8 +17,8 @@ LEVELS = [int(x) for x in os.environ.get('GFS_BENCH_CLIENTS', '1,2,4,8,16,32').s
 
 
 def worker(args):
-    """One client process: write its own file, read it back, verify."""
-    addrs, idx, size_mb, level = args
+    """One client process: write its own file, or read it back and verify."""
+    addrs, idx, size_mb, level, phase = args
     import logging as lg
     lg.getLogger().setLevel(lg.ERROR)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -30,17 +30,16 @@ def worker(args):
         # CreateFile fail with 'already exists' and looks like a
         # concurrency failure when it is just the benchmark's own bug.
         path = f'/bench/n{level}/conc_{idx}.bin'
-        t0 = time.perf_counter()
-        if not cl.create_file(path):
-            return {'idx': idx, 'ok': False, 'why': 'create'}
-        if not cl.write_file(path, payload, 0):
-            return {'idx': idx, 'ok': False, 'why': 'write'}
-        w = time.perf_counter() - t0
-        t1 = time.perf_counter()
-        got = cl.read_file(path)
-        r = time.perf_counter() - t1
-        return {'idx': idx, 'ok': got == payload, 'write_s': w, 'read_s': r,
-                'bytes': len(payload)}
+        start = time.time()
+        if phase == 'write':
+            if not cl.create_file(path):
+                return {'idx': idx, 'ok': False, 'why': 'create'}
+            ok = cl.write_file(path, payload, 0)
+        else:
+            ok = cl.read_file(path) == payload
+        end = time.time()
+        return {'idx': idx, 'ok': ok, 'why': phase, 'start': start, 'end': end,
+                's': end - start}
     except Exception as e:
         return {'idx': idx, 'ok': False, 'why': f'{type(e).__name__}: {e}'}
 
@@ -52,22 +51,27 @@ def main():
     addrs = c.all_master_addresses
     try:
         for n in LEVELS:
-            jobs = [(addrs, i, PER_CLIENT_MB, n) for i in range(n)]
-            t0 = time.perf_counter()
+            # Everyone writes, then everyone reads. Adding the two together,
+            # as this did before, gives a figure that is neither.
             with mp.Pool(processes=n) as pool:
-                out = pool.map(worker, jobs)
-            wall = time.perf_counter() - t0
-
-            good = [o for o in out if o.get('ok')]
-            total_bytes = sum(o['bytes'] for o in good) * 2   # write + read
-            res.add(clients=n,
-                    succeeded=f'{len(good)}/{n}',
-                    aggregate_mbps=throughput_mbps(total_bytes, wall),
-                    wall_s=round(wall, 2),
-                    write_p50=round(percentiles([o['write_s'] for o in good]).get('p50', 0), 3),
-                    write_p95=round(percentiles([o['write_s'] for o in good]).get('p95', 0), 3),
-                    read_p50=round(percentiles([o['read_s'] for o in good]).get('p50', 0), 3),
-                    failures=[o.get('why') for o in out if not o.get('ok')][:2])
+                for phase in ('write', 'read'):
+                    jobs = [(addrs, i, PER_CLIENT_MB, n, phase) for i in range(n)]
+                    out = pool.map(worker, jobs, chunksize=1)
+                    good = [o for o in out if o['ok']]
+                    # First start to last finish, so process start-up and
+                    # imports are not counted.
+                    wall = (max(o['end'] for o in good) - min(o['start'] for o in good)
+                            if good else 0)
+                    p = percentiles([o['s'] for o in good])
+                    res.add(clients=n, phase=phase,
+                            succeeded=f'{len(good)}/{n}',
+                            aggregate_mbps=throughput_mbps(
+                                len(good) * PER_CLIENT_MB * 1024 * 1024, wall),
+                            wall_s=round(wall, 2),
+                            p50_s=round(p.get('p50', 0), 3),
+                            p95_s=round(p.get('p95', 0), 3),
+                            load_avg=round(os.getloadavg()[0], 1),
+                            failures=[o['why'] for o in out if not o['ok']][:2])
     finally:
         c.destroy()
     res.save({'per_client_mb': PER_CLIENT_MB})

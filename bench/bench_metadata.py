@@ -27,7 +27,7 @@ def creator(a):
     addrs, wid, n, tag = a
     import logging as lg, sys
     lg.getLogger().setLevel(lg.CRITICAL)
-    sys.path.insert(0, '/Users/ayushmsheta/Downloads/graviton/gfs/google_file_system_with_multiple_masters')
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from client import MultiMasterGFSClient
     cl = MultiMasterGFSClient(addrs)
     ok = 0
