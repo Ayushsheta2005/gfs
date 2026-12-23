@@ -63,8 +63,11 @@ fails if that takes as long as the RPC timeout.
 ## Consequences
 
 - **Mutations of one chunk no longer overlap.** Concurrent appends to one file
-  queue behind each other and behind the slowest secondary. Different chunks
-  are independent. A waiting mutation occupies one of the 64 gRPC threads, so
+  queue behind each other and behind the slowest secondary. Eight clients
+  appending to one file were slower than before in both of two comparisons on
+  a laptop; it was too busy at the time for the figures to be worth quoting.
+  The old code was faster because it lost records. Different chunks are
+  independent. A waiting mutation occupies one of the 64 gRPC threads, so
   more than 64 at once on one server can starve the forwards it is waiting
   for, until the 10 s timeout.
 - **A lease grant now costs an fsync** and a metadata push, once per chunk per
