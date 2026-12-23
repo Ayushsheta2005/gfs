@@ -2257,8 +2257,11 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                     message="I am the current leader"
                 )
             else:
-                # This master is not the leader
-                leader_info = self.master.get_leader_info()
+                # This master is not the leader. If it won the election but is
+                # still catching up, there is no leader to send anyone to yet.
+                leader_info = None
+                if self.master.leader_id != self.master.master_id:
+                    leader_info = self.master.get_leader_info()
                 if leader_info:
                     # We know who the leader is, redirect chunk server
                     # Create primary master info to redirect chunk server

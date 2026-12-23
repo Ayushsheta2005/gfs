@@ -11,6 +11,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import grpc  # noqa: E402
+import pytest  # noqa: E402
 
 import client as C  # noqa: E402
 import gfs_pb2 as pb  # noqa: E402
@@ -47,14 +48,22 @@ class Reply:
 
 class FakeServers:
     """Master and chunk server in one: everything succeeds except the size
-    update, which answers whatever `size_replies` says, in order."""
+    update, which answers whatever `size_replies` says, in order. Optional
+    `lease_replies` come before the lease is granted."""
 
-    def __init__(self, size_replies):
+    def __init__(self, size_replies, lease_replies=()):
         self.size_replies = list(size_replies)
+        self.lease_replies = list(lease_replies)
 
     def RequestLease(self, request, **kw):
+        assert kw.get('timeout'), 'a frozen leader would block the client for ever'
+        if self.lease_replies:
+            reply = self.lease_replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         loc = pb.ChunkLocation(server_id='cs0', address='127.0.0.1', port=1)
-        return Reply(primary_server='cs0', locations=[loc], chunk_version=1)
+        return Reply(success=True, primary_server='cs0', locations=[loc], chunk_version=1)
 
     def PushData(self, request, **kw):
         return Reply(pipeline_complete=True)
@@ -77,12 +86,12 @@ class Unavailable(grpc.RpcError):
         return grpc.StatusCode.UNAVAILABLE
 
 
-def write_and_append(monkeypatch, size_replies):
+def write_and_append(monkeypatch, size_replies, lease_replies=()):
     results = []
     for operation in ('write', 'append'):
         client = make_client(monkeypatch)
         client.current_leader = 'leader'
-        servers = FakeServers(size_replies)
+        servers = FakeServers(size_replies, lease_replies)
         monkeypatch.setattr(client, 'get_master_stub', lambda a, s=servers: s)
         monkeypatch.setattr(client, 'get_chunk_server_stub', lambda a, p, s=servers: s)
         monkeypatch.setattr(client, 'discover_leader', lambda c=client, **kw: (
@@ -108,3 +117,27 @@ def test_the_size_update_is_retried_on_the_next_leader(monkeypatch):
                Reply(success=False, message='Not the leader master, please retry with the leader'),
                Reply()]
     assert write_and_append(monkeypatch, replies) == [True, True]
+
+
+class TimedOut(grpc.RpcError):
+    def code(self):
+        return grpc.StatusCode.DEADLINE_EXCEEDED
+
+
+@pytest.mark.parametrize('failure', [
+    Unavailable(), TimedOut(),
+    Reply(success=False, message='Not the leader master, please retry with the leader')])
+def test_a_lease_request_looks_for_the_new_leader(monkeypatch, failure):
+    """It used to ask the leader it knew three times and give up, or wait for
+    ever if that leader was frozen."""
+    searches = []
+    real = C.MultiMasterGFSClient._execute_with_leader_failover
+
+    def spy(self, *args):
+        self.discover_leader = lambda **kw: (
+            searches.append(1), setattr(self, 'current_leader', 'leader')) and True
+        return real(self, *args)
+    monkeypatch.setattr(C.MultiMasterGFSClient, '_execute_with_leader_failover', spy)
+
+    assert write_and_append(monkeypatch, [Reply()], [failure]) == [True, True]
+    assert len(searches) == 2       # one for the write, one for the append

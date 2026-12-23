@@ -285,9 +285,12 @@ def test_a_new_leader_keeps_its_heartbeats_going_but_waits_to_serve(tmp_path, mo
     if free:
         m.state_lock.release()
     served = m.is_leader()
+    announced = M.MasterServiceServicer(m).GetPrimaryMaster(
+        pb.GetPrimaryMasterRequest(requester_id='client'), None).success
     answer.set()
     t.join(5)
 
     assert free, 'state_lock held while catching up'
     assert not served, 'served clients before catching up'
+    assert not announced, 'sent clients to a leader that turns them away'
     assert m.is_leader()

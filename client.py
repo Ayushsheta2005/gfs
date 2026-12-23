@@ -1461,12 +1461,6 @@ class MultiMasterGFSClient:
             return None
 
 
-    def get_leader_stub(self):
-        """Get the leader master stub"""
-        if not self.current_leader:
-            return None
-        return self.get_master_stub(self.current_leader)
-
     def _ip_prefix_distance(self, ip1: str, ip2: str) -> int:
         """Return a distance score based on IP prefix matching (lower is closer)."""
         # Normalize localhost
@@ -1507,6 +1501,22 @@ class MultiMasterGFSClient:
                 loc['port']  # ✅ Tiebreaker for equal IP distances (localhost scenario)
             )
         )
+
+    def _request_lease(self, chunk_handle: str):
+        """Ask the leader who the primary is; find the new leader if the one we
+        know has gone, was replaced, or does not answer."""
+        def _request_lease_op(stub):
+            try:
+                response = stub.RequestLease(
+                    gfs_pb2.RequestLeaseRequest(
+                        chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle)),
+                    timeout=10.0)
+            except grpc.RpcError as e:
+                raise Exception(f"lease request failed: {e.code()}")
+            if not response.success and "Not the leader" in response.message:
+                raise Exception(response.message)
+            return response
+        return self._execute_with_leader_failover(_request_lease_op)
 
     def _update_chunk_size(self, chunk_handle: str, size: int) -> bool:
         """Tell the master how far a chunk now reaches, on whichever master
@@ -1554,16 +1564,7 @@ class MultiMasterGFSClient:
         for attempt in range(max_retries):
             try:
                 # === GFS STEP 1: Request lease from master ===
-                leader_stub = self.get_leader_stub()
-                if not leader_stub:
-                    self.logger.error("No leader available for lease request")
-                    continue
-                    
-                lease_response = leader_stub.RequestLease(
-                    gfs_pb2.RequestLeaseRequest(
-                        chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle)
-                    )
-                )
+                lease_response = self._request_lease(chunk_handle)
                 
                 if not lease_response.success:
                     self.logger.warning(f"Failed to get lease: {lease_response.message}")
@@ -1722,16 +1723,7 @@ class MultiMasterGFSClient:
         for attempt in range(max_retries):
             try:
                 # === STEP 1: Request lease from master ===
-                leader_stub = self.get_leader_stub()
-                if not leader_stub:
-                    self.logger.error("No leader available for lease request")
-                    continue
-                
-                lease_response = leader_stub.RequestLease(
-                    gfs_pb2.RequestLeaseRequest(
-                        chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle)
-                    )
-                )
+                lease_response = self._request_lease(chunk_handle)
                 
                 if not lease_response.success:
                     self.logger.warning(f"Failed to get lease: {lease_response.message}")
