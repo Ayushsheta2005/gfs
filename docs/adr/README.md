@@ -20,10 +20,11 @@ the questions that get asked about this system:
 | [004](004-garbage-collection.md) | Lazy GC driven by what chunk servers report |
 | [005](005-erasure-coding.md) | Reed–Solomon RS(6,3), hand-rolled; replication stays for hot data |
 | [006](006-client-metadata-cache.md) | Client metadata cache: LRU + TTL + invalidate on contradiction |
-| [007](007-deterministic-simulation.md) | Deterministic simulation testing; two protocol bugs found and fixed |
+| [007](007-deterministic-simulation.md) | Deterministic simulation testing; lease and failover bugs found and fixed |
 | [008](008-timing-constants.md) | Heartbeat and election timeouts cut by ~6× |
 | [009](009-grpc-transport.md) | Raise the gRPC message cap and share channel options |
 | [010](010-thread-pool.md) | Thread pool 10 → 64 on both servers |
+| [011](011-mutation-order-and-fencing.md) | One mutation order per chunk; versions fence off a replaced primary |
 
 ## Sources
 

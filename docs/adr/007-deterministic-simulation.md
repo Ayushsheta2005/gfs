@@ -1,6 +1,6 @@
 # ADR-007 — Deterministic simulation testing
 
-**Status:** implemented · **Code:** `simulation/` · **Tests:** `tests/test_simulation.py` (21)
+**Status:** implemented · **Code:** `simulation/` · **Tests:** `tests/test_simulation.py`
 
 ## The problem
 
@@ -46,7 +46,7 @@ bugs this exists to find:
 | Invariant | What it protects |
 |---|---|
 | `at_most_one_leader_per_term` | election safety; two leaders in one term means someone voted twice |
-| `no_two_leases_on_one_chunk` | mutation ordering; two primaries means replicas silently diverge |
+| `a_new_lease_outranks_every_earlier_one` | mutation ordering; chunk servers can tell the current primary from a replaced one ([ADR-011](011-mutation-order-and-fencing.md)) |
 | `committed_writes_are_never_lost` | the durability claim in [ADR-001](001-operation-log.md) |
 | `term_never_decreases` | monotonicity; a node whose term went backwards re-grants votes it already cast |
 
@@ -87,8 +87,11 @@ objects and no master reference specifically so this would be possible.
 ## Consequences
 
 - Two descriptions of the protocol now exist and can drift. The model is a
-  liability if nobody maintains it. Mitigated by importing the timing
-  constants from `gfs_config`, so at least the numbers cannot diverge.
+  liability if nobody maintains it. **They did drift**: the model granted
+  0.5 s leases against 60 s in production, and had its own copy of the lease
+  window. A 0.5 s lease has always expired by the time a new leader exists, so
+  no seed could show bug 3 below. Both now come from `gfs_config`, and a test
+  checks it.
 - A green simulator proves nothing about threading bugs, gRPC behaviour, or
   disk failures. It covers protocol logic only.
 - Determinism is easy to break by accident. Several tests exist purely to
@@ -112,7 +115,8 @@ m0 is partitioned from the others but **cannot know it has been deposed** —
 nothing reaches it to say so — and keeps granting leases while the majority
 side elects m2, which grants leases on the same chunks. 240 ms of two
 primaries, which in the real system means two independent mutation orders
-and replicas that diverge.
+and replicas that diverge. (The trace is from the model as it was then, with
+0.5 s leases.)
 
 This is issue (1) from `issues.txt`, with a reproducer.
 
@@ -143,24 +147,47 @@ old leader alone, which no surviving peer ever received, is still gone. Only
 majority-ack-before-reply fixes that, and that means a genuine replicated
 log. The residual rate is measured below rather than hidden.
 
+### 3. A new leader reused lease versions (safety)
+
+Not found by the simulator, but by reading the code, because of the drift
+described above. With the real lease length it takes **one** fault, `crash m2`:
+
+```
+1.3285  m2 grants lease on chunk1 to cs0, version 2
+2.5051  CRASH m2
+3.9411  m1 BECOMES LEADER term=2
+4.7463  m1 grants lease on chunk1 to cs0, version 2
+```
+
+The old lease has 57 s to run. If m1 picks another server, two primaries hold
+the same version and no chunk server can tell which is current. Fixed by
+starting versions from the term: [ADR-011](011-mutation-order-and-fencing.md).
+
+This also changed the invariant. The old one, "no two live leases on one
+chunk", held only because of the 0.5 s leases. With 60 s it is false after
+any failover, and preventing that would mean refusing writes for a minute.
+What the system guarantees, and what is now checked, is that the newer lease
+always outranks the older.
+
 ## Measured
 
-1000 seeds × 20 virtual seconds in **3.1 s of real time** — a ~6500×
-speedup, which is what makes exploring thousands of schedules practical.
+Violations in 1000 seeds × 20 virtual seconds. A run stops at its first
+violation, so the columns compete: a run that fails on a lease is not counted
+under durability.
 
-Violations per 500 seeds, by configuration:
-
-| Configuration | Total | durability | lease safety |
+| Configuration | Clean | durability | lease version |
 |---|---|---|---|
-| baseline (as originally written) | **40** | 38 | 2 |
-| + catch-up on promotion | 10 | 8 | 2 |
-| + leader lease only | 32 | 32 | **0** |
-| + both fixes | **6** | 6 | **0** |
+| no fixes | 458 | 44 | 498 |
+| catch-up + leader lease | 503 | 8 | 489 |
+| catch-up + term in version | 929 | 22 | 49 |
+| leader lease + term in version | 938 | 62 | **0** |
+| all three | **977** | 23 | **0** |
 
-So: the leader lease **eliminates** the lease-safety bug, catch-up cuts
-durability violations by ~79%, and together they take total violations down
-**85%**. The remaining 6 are the irreducible no-consensus case, and they
-stay on the board until the metadata path becomes a real replicated log.
+Both lease rules are needed: without the leader lease, a deposed leader still
+hands out leases that its successor's have already outranked. Comparing the
+last two rows, catch-up cuts durability violations from 62 to 23. Those 23 are
+the no-consensus case, and stay until the metadata path becomes a real
+replicated log.
 
 `at_most_one_leader_per_term` and `term_never_decreases` never fired, before
 or after. The election logic was already sound; it was everything built on

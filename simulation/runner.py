@@ -60,25 +60,22 @@ def at_most_one_leader_per_term(cluster) -> Optional[str]:
     return None
 
 
-def no_two_leases_on_one_chunk(cluster) -> Optional[str]:
-    """Lease exclusivity.
+def a_new_lease_outranks_every_earlier_one(cluster) -> Optional[str]:
+    """Primary fencing.
 
-    Leases are what order concurrent mutations in GFS. Two live leases on one
-    chunk means two primaries sequencing writes independently, and replicas
-    silently diverge.
+    After a failover the old primary's lease can still have most of a minute
+    to run, so two servers may each believe they are primary. That is
+    harmless only if chunk servers can tell which one is current, and they do
+    it by version: the newer lease must always have the higher one.
     """
-    now = cluster.sim.clock.now
-    holders: Dict[str, List[Tuple[str, str]]] = {}
-    for m in cluster.masters.values():
-        if m.state != LEADER:
-            continue
-        for chunk, lease in m.leases.items():
-            if lease['expires'] > now:
-                holders.setdefault(chunk, []).append((m.id, lease['holder']))
-    for chunk, hs in holders.items():
-        distinct = {h for _, h in hs}
-        if len(distinct) > 1:
-            return f'chunk {chunk} leased to {sorted(distinct)} simultaneously'
+    granted = cluster.sim.leases_granted
+    if not granted:
+        return None
+    chunk, holder, version, _ = granted[-1]       # checked after every event
+    for c, h, v, when in granted[:-1]:
+        if c == chunk and v >= version:
+            return (f'{chunk}: new lease for {holder} has version {version}, '
+                    f'but {h} got {v} at t={when:.3f}')
     return None
 
 
@@ -110,7 +107,7 @@ def term_never_decreases(cluster) -> Optional[str]:
 
 INVARIANTS: List[Tuple[str, Callable]] = [
     ('at_most_one_leader_per_term', at_most_one_leader_per_term),
-    ('no_two_leases_on_one_chunk', no_two_leases_on_one_chunk),
+    ('a_new_lease_outranks_every_earlier_one', a_new_lease_outranks_every_earlier_one),
     ('committed_writes_are_never_lost', committed_writes_are_never_lost),
     ('term_never_decreases', term_never_decreases),
 ]
@@ -195,7 +192,9 @@ def apply_faults(cluster, faults: List[Fault]):
 # ==========================================================================
 def drive_workload(cluster, rng, duration: float, n_ops: int):
     """Clients asking the leader for leases and acknowledging writes."""
-    chunks = [f'chunk{i}' for i in range(5)]
+    # Enough chunks that some are first leased late in the run: with 60 s
+    # leases each master names a primary for a chunk only once.
+    chunks = [f'chunk{i}' for i in range(20)]
     cs_ids = sorted(cluster.chunkservers)
 
     for i in range(n_ops):
@@ -203,14 +202,17 @@ def drive_workload(cluster, rng, duration: float, n_ops: int):
         chunk = rng.choice(chunks)
         holder = rng.choice(cs_ids)
         op_id = f'op{i}'
+        pick = rng.random()      # drawn now, so faults cannot shift later draws
 
-        def make(c, h, oid):
+        def make(c, h, oid, pick):
             def run():
                 leaders = cluster.leaders()
                 if not leaders:
                     return
-                leader = leaders[0]
-                if leader.grant_lease(c, h, duration=0.5):
+                # A client that has not noticed a failover still talks to
+                # the old leader.
+                leader = leaders[int(pick * len(leaders))]
+                if leader.grant_lease(c, h):
                     # An acknowledged write. From here on, losing it is a
                     # durability violation.
                     leader.committed.add(oid)
@@ -219,7 +221,7 @@ def drive_workload(cluster, rng, duration: float, n_ops: int):
                         if m.running:
                             m.committed.add(oid)
             return run
-        cluster.sim.at(at, make(chunk, holder, op_id), 'client')
+        cluster.sim.at(at, make(chunk, holder, op_id, pick), 'client')
 
 
 # ==========================================================================

@@ -28,8 +28,8 @@ from simulation.model import LEADER, SimCluster  # noqa: E402
 from simulation.runner import (  # noqa: E402
     INVARIANTS,
     Fault,
+    a_new_lease_outranks_every_earlier_one,
     at_most_one_leader_per_term,
-    no_two_leases_on_one_chunk,
     run_seed,
     shrink,
 )
@@ -37,12 +37,14 @@ from simulation.runner import (  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def fixes_enabled():
-    """Both protocol fixes on by default; individual tests flip them off."""
+    """All protocol fixes on by default; individual tests flip them off."""
     model.SimMaster.CATCH_UP_ON_PROMOTION = True
     model.SimMaster.ENFORCE_LEADER_LEASE = True
+    model.SimMaster.TERM_IN_LEASE_VERSION = True
     yield
     model.SimMaster.CATCH_UP_ON_PROMOTION = True
     model.SimMaster.ENFORCE_LEADER_LEASE = True
+    model.SimMaster.TERM_IN_LEASE_VERSION = True
 
 
 # ==================================================================
@@ -183,23 +185,28 @@ def test_the_leader_invariant_permits_leaders_in_different_terms():
     assert at_most_one_leader_per_term(c) is None
 
 
-def test_the_lease_invariant_catches_two_primaries():
+@pytest.mark.parametrize('second, ok', [(7, True), (5, False), (4, False)])
+def test_the_lease_invariant_compares_versions(second, ok):
     c = SimCluster(seed=1, n_masters=2, n_chunkservers=2)
-    ms = list(c.masters.values())
-    for i, m in enumerate(ms):
-        m.state = LEADER
-        m.leases['chunkX'] = {'holder': f'cs{i}', 'expires': 1e9, 'term': 1}
-    assert no_two_leases_on_one_chunk(c) is not None
+    c.sim.leases_granted = [('chunkX', 'cs0', 5, 1.0), ('other', 'cs0', 9, 2.0),
+                            ('chunkX', 'cs1', second, 3.0)]
+    assert (a_new_lease_outranks_every_earlier_one(c) is None) == ok
 
 
-def test_the_lease_invariant_ignores_expired_leases():
-    c = SimCluster(seed=1, n_masters=2, n_chunkservers=2)
-    ms = list(c.masters.values())
-    ms[0].state = LEADER
-    ms[0].leases['chunkX'] = {'holder': 'cs0', 'expires': -1, 'term': 1}
-    ms[1].state = LEADER
-    ms[1].leases['chunkX'] = {'holder': 'cs1', 'expires': 1e9, 'term': 2}
-    assert no_two_leases_on_one_chunk(c) is None
+def test_the_simulator_uses_the_shipped_lease_constants():
+    """It used to grant 0.5 s leases against 60 s in production, short enough
+    to have always expired by the time a new leader was elected. The seeds
+    could not show what happens to a lease that outlives its leader."""
+    import gfs_config
+    assert model.LEASE_TIMEOUT == gfs_config.LEASE_TIMEOUT
+    assert model.LEADER_LEASE_WINDOW == gfs_config.LEADER_LEASE_WINDOW
+    assert gfs_config.LEADER_LEASE_WINDOW < gfs_config.ELECTION_TIMEOUT_MIN / 1000
+    c = SimCluster(seed=11, n_masters=3, n_chunkservers=3)
+    c.run(10.0)
+    [leader] = c.leaders()
+    assert leader.grant_lease('chunkX', 'cs0')
+    assert (leader.leases['chunkX']['expires']
+            == c.sim.clock.now + gfs_config.LEASE_TIMEOUT)
 
 
 # ==================================================================
@@ -222,30 +229,30 @@ def test_election_safety_holds_across_the_seed_corpus():
             pytest.fail(f'seed {seed}: {report["detail"]}\n{report["trace"]}')
 
 
-def test_lease_exclusivity_holds_with_the_leader_lease_guard():
-    """Found by the simulator: a partitioned leader kept granting leases
-    while the majority side elected a replacement doing the same, giving two
-    primaries on one chunk. See ADR-007."""
-    for seed in SEED_CORPUS:
+def lease_violation(seeds):
+    for seed in seeds:
         report = run_seed(seed, duration=20.0, n_faults=12, n_ops=40,
                           drop_rate=0.02)
-        if report and report['name'] == 'no_two_leases_on_one_chunk':
-            pytest.fail(f'seed {seed}: {report["detail"]}\n{report["trace"]}')
+        if report and report['name'] == 'a_new_lease_outranks_every_earlier_one':
+            return f'seed {seed}: {report["detail"]}\n{report["trace"]}'
+    return None
 
 
-def test_removing_the_leader_lease_guard_reintroduces_the_bug():
-    """Guards the fix. If this ever stops failing, either the bug came back
+def test_every_new_lease_outranks_earlier_ones():
+    """Two bugs found here: a partitioned leader kept granting leases while
+    the majority elected a replacement doing the same (ADR-007), and a new
+    leader reused version numbers its predecessor had given out (ADR-011)."""
+    violation = lease_violation(SEED_CORPUS)
+    assert not violation, violation
+
+
+@pytest.mark.parametrize('rule', ['ENFORCE_LEADER_LEASE', 'TERM_IN_LEASE_VERSION'])
+def test_removing_either_lease_rule_reintroduces_its_bug(monkeypatch, rule):
+    """Guards the fixes. If this ever stops failing, either the bug came back
     by another route or the simulator stopped injecting partitions -- both
     worth knowing, and neither visible from a green suite."""
-    model.SimMaster.ENFORCE_LEADER_LEASE = False
-    found = None
-    for seed in range(400):
-        report = run_seed(seed, duration=20.0, n_faults=12, n_ops=40,
-                          drop_rate=0.02)
-        if report and report['name'] == 'no_two_leases_on_one_chunk':
-            found = (seed, report['detail'])
-            break
-    assert found, 'expected the unguarded protocol to violate lease exclusivity'
+    monkeypatch.setattr(model.SimMaster, rule, False)
+    assert lease_violation(range(400)), f'nothing went wrong without {rule}'
 
 
 def test_catch_up_on_promotion_reduces_durability_violations():

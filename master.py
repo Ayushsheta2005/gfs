@@ -1057,7 +1057,7 @@ class MultiMasterGFS:
 
         A new lease carries a higher chunk version than every earlier one.
         That is what stops a replaced primary: the chunk servers refuse a
-        version lower than the newest they have seen. See ADR-009.
+        version lower than the newest they have seen. See ADR-011.
         """
         with self.metadata_lock:
             if chunk_handle not in self.chunks:

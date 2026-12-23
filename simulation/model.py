@@ -26,6 +26,8 @@ from typing import Dict, List, Optional, Set
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from gfs_config import (  # noqa: E402
+    LEADER_LEASE_WINDOW, LEASE_TIMEOUT, LEASE_VERSIONS_PER_TERM)
 from simulation.core import Network, Simulator  # noqa: E402
 
 
@@ -79,6 +81,7 @@ class SimMaster:
         # What a leader tracks
         self.chunk_servers: Dict[str, float] = {}     # id -> last heartbeat
         self.leases: Dict[str, dict] = {}             # chunk -> lease
+        self.versions: Dict[str, int] = {}            # chunk -> lease version
         self.committed: Set[str] = set()              # acknowledged writes
 
         # Populated by SimCluster so catch-up can read peer state directly.
@@ -225,7 +228,7 @@ class SimMaster:
         # A majority includes this node itself, so it needs acks from
         # ceil(n/2) peers out of n total.
         fresh = sum(1 for t in self.recent_acks.values()
-                    if now - t <= self.LEADER_LEASE_WINDOW)
+                    if now - t <= LEADER_LEASE_WINDOW)
         if fresh + 1 > (len(self.peers) + 1) // 2:
             self.last_majority_ack = now
 
@@ -233,44 +236,49 @@ class SimMaster:
         self.chunk_servers[src] = self.sim.clock.now
 
     # ------------------------------------------------------------ leases
-    # A leader may grant leases only while it has had majority contact
-    # within this window. Must be comfortably shorter than the minimum
-    # election timeout, so a leader that loses contact stops granting
-    # strictly before any replacement can be elected. Found necessary by the
-    # simulator -- see ADR-007.
-    LEADER_LEASE_WINDOW = 0.4
+    # Two rules together keep replicas from diverging. ADR-007 and ADR-011.
+    #
+    # 1. A leader grants only while it has had majority contact within
+    #    LEADER_LEASE_WINDOW, which is shorter than the minimum election
+    #    timeout, so it stops before a replacement can be elected.
+    # 2. A lease carries a version that starts from the term, so a new
+    #    leader's leases outrank those of its predecessor, including ones it
+    #    was never told about. Chunk servers refuse the lower version.
+    #
+    # The flags exist so that tests can show each rule is needed.
     ENFORCE_LEADER_LEASE = True
+    TERM_IN_LEASE_VERSION = True
 
-    def grant_lease(self, chunk: str, holder: str, duration: float) -> bool:
-        """Grant a write lease, if one is not already outstanding.
-
-        The invariant this must preserve is that two servers never hold a
-        lease on the same chunk at the same time -- that is what orders
-        concurrent mutations in GFS. Two primaries means two independent
-        mutation orders and replicas that silently diverge.
-        """
+    def grant_lease(self, chunk: str, holder: str) -> bool:
+        """Name a primary for a chunk, or confirm the one it has."""
         if self.state != LEADER or not self.running:
             return False
         now = self.sim.clock.now
 
         # A partitioned leader does not know it has been deposed: nothing
-        # reaches it to say so. Without this check it keeps handing out
-        # leases while the majority side elects a new leader doing the same
-        # thing -- which the simulator reproduced on seed 165 as 240ms of
-        # two primaries on one chunk.
+        # reaches it to say so.
         if self.ENFORCE_LEADER_LEASE:
-            if now - self.last_majority_ack > self.LEADER_LEASE_WINDOW:
+            if now - self.last_majority_ack > LEADER_LEASE_WINDOW:
                 self.sim.record(
                     f'{self.id} REFUSES lease on {chunk}: no majority contact '
                     f'for {now - self.last_majority_ack:.3f}s')
                 return False
         existing = self.leases.get(chunk)
         if existing and existing['expires'] > now:
-            return existing['holder'] == holder
-        self.leases[chunk] = {'holder': holder, 'expires': now + duration,
-                              'term': self.term}
-        self.sim.record(f'{self.id} grants lease on {chunk} to {holder} '
-                        f'until {now + duration:.3f}')
+            return True          # the client is sent to the current primary
+
+        # Survives a crash, as the logged version does in master.py. It is
+        # not replicated here: the worst case, a leader that dies before its
+        # grant reaches a peer.
+        version = self.versions.get(chunk, 1) + 1
+        if self.TERM_IN_LEASE_VERSION:
+            version = max(version, self.term * LEASE_VERSIONS_PER_TERM)
+        self.versions[chunk] = version
+        self.leases[chunk] = {'holder': holder, 'term': self.term,
+                              'expires': now + LEASE_TIMEOUT, 'version': version}
+        self.sim.leases_granted.append((chunk, holder, version, now))
+        self.sim.record(f'{self.id} grants lease on {chunk} to {holder}, '
+                        f'version {version}')
         return True
 
     def active_leases(self) -> Dict[str, dict]:
@@ -330,6 +338,8 @@ class SimCluster:
                                 MASTER_HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL)
 
         self.sim = Simulator(seed)
+        # Every grant by any master, in order: (chunk, holder, version, time).
+        self.sim.leases_granted = []
         self.net = Network(self.sim, min_latency=min_latency,
                            max_latency=max_latency, drop_rate=drop_rate)
 

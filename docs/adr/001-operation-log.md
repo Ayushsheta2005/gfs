@@ -99,7 +99,10 @@ between.
 
 - **Holding `metadata_lock` for the whole checkpoint.** Two lines instead of
   forty, and equally correct. Rejected because every client operation would
-  wait for the JSON encoding and the fsync of the entire namespace.
+  wait for the JSON encoding and the fsync of the entire namespace. The gain
+  is smaller than it sounds: copying the state, which still happens under the
+  lock, took longer than writing the file when measured (up to 20,000 files,
+  on a laptop SSD). A copy-on-write snapshot would be the real fix.
 - **Logging the request and re-running the handler on replay.** Compact, and
   how a state machine replication system normally does it — but it makes every
   handler a replay-correctness hazard: any nondeterminism (a timestamp, a
