@@ -612,6 +612,11 @@ class MultiMasterGFSClient:
             # all and the read continues down the shard path.
             return self.read_chunk(chunk_handle, offset, length, retried_fresh=True)
 
+        # During a conversion the master may still list replicas that are
+        # being deleted, next to a shard set that can serve the read.
+        if chunk_handle in self._ec_info:
+            return self._read_chunk_ec(chunk_handle, offset, length)
+
         full_error_msg = f"Unable to reach any chunk server for chunk {chunk_handle}. Tried {len(sorted_locations)} replicas. " + "; ".join(error_details)
 
         self.logger.error(full_error_msg)

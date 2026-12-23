@@ -669,6 +669,7 @@ class MultiMasterGFS:
                 continue
             freed = chunk.locations
             chunk.locations = set()
+            self.ec.retired.add(handle)
 
             # Clearing master-side locations is not enough: the bytes are
             # still on those disks, and the ordinary GC diff will never flag
@@ -2027,7 +2028,13 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
             # the target simply starts reporting the chunk.
             for handle in chunks:
                 chunk = self.master.chunks.get(handle)
-                if chunk is not None:
+                if chunk is not None and handle in self.master.ec.retired:
+                    # Superseded by shards: this server has not acted on the
+                    # delete order yet. Not a location any more, and order it
+                    # again in case the reply that carried it was lost.
+                    self.master.replication._pending_deletes.setdefault(
+                        server_id, set()).add(handle)
+                elif chunk is not None:
                     if server_id not in chunk.locations:
                         chunk.locations.add(server_id)
                         self.master.replication.note_replica_present(handle, server_id)

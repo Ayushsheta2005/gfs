@@ -70,3 +70,53 @@ def test_a_server_that_lost_a_chunk_is_dropped_once_the_chunk_is_not_new(service
 
     heartbeat(servicer, 'cs1', [])
     assert servicer.master.chunks[handle].locations == {'cs0', 'cs2'}
+
+
+# ------------------------------------------------- erasure-coded chunks
+@pytest.fixture
+def converted(servicer):
+    """A chunk whose shards have all landed and whose replicas the master has
+    just retired. cs0..cs2 still have the whole replica on disk: they learn
+    about the deletion from the reply to their *next* heartbeat."""
+    m = servicer.master
+    handle = allocate(servicer)
+    for s in SERVERS:
+        heartbeat(servicer, s, [handle])
+    m.ec_enabled = True
+    m.ec.k, m.ec.m = 2, 1
+    m.ec._encoding[handle] = ('cs0', float('inf'))
+    for i, s in enumerate(SERVERS):
+        heartbeat(servicer, s, [handle], shards=[shard(handle, i, s)])
+    m._run_ec_cycle(m.live_chunk_servers())
+    assert m.chunks[handle].locations == set()
+    return servicer, handle
+
+
+def shard(handle, index, server_id):
+    return pb.ShardLocation(server_id=server_id, shard_index=index,
+                            chunk_handle=handle, original_length=10,
+                            data_shards=2, parity_shards=1)
+
+
+def test_a_retired_replica_does_not_come_back_as_a_location(converted):
+    """The heartbeat that carries the delete order back still lists the
+    replica. Recording it again sent clients to a copy that was gone a moment
+    later -- and if that server then died, for good."""
+    servicer, handle = converted
+    reply = heartbeat(servicer, 'cs0', [handle], shards=[shard(handle, 0, 'cs0')])
+
+    assert [h.handle for h in reply.chunks_to_delete] == [handle]
+    assert servicer.master.chunks[handle].locations == set()
+    r = servicer.GetChunkLocations(pb.GetChunkLocationsRequest(
+        chunk_handle=pb.ChunkHandle(handle=handle)), None)
+    assert not r.locations and len(r.ec.shards) == 3
+
+
+def test_a_retired_replica_is_deleted_even_if_the_first_order_was_lost(converted):
+    """The order is dequeued when it is sent, so a lost reply must not leave
+    the replica on disk for ever."""
+    servicer, handle = converted
+    mine = [shard(handle, 0, 'cs0')]
+    heartbeat(servicer, 'cs0', [handle], shards=mine)
+    again = heartbeat(servicer, 'cs0', [handle], shards=mine)
+    assert [h.handle for h in again.chunks_to_delete] == [handle]

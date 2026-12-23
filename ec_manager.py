@@ -88,6 +88,10 @@ class ECManager:
         self._shard_deletes: Dict[str, Set[Tuple[str, int]]] = {}
         # handles whose replicas may now be dropped
         self._replicas_to_drop: Set[str] = set()
+        # handles whose replicas have been dropped: shards are the only copy
+        # the master may hand out. In memory only; a restarted master relearns
+        # shards and replicas from heartbeats.
+        self.retired: Set[str] = set()
 
         self.stats = {'encodes_started': 0, 'encodes_completed': 0,
                       'encodes_timed_out': 0, 'repairs_started': 0,
@@ -357,6 +361,7 @@ class ECManager:
         with self._lock:
             self.ec_chunks.pop(handle, None)
             self._encoding.pop(handle, None)
+            self.retired.discard(handle)
             for key in [k for k in self._repairing if k[0] == handle]:
                 del self._repairing[key]
 
