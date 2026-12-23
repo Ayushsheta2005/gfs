@@ -70,6 +70,22 @@ def total(cluster, fn):
     return sum(len(fn(p)) for p in cluster.chunkservers if p.alive())
 
 
+def await_converted(cluster, chunks=1):
+    """Wait until the conversion is *finished*: every shard reported and every
+    whole replica off the disks. `ec_chunks` alone is not enough -- it counts a
+    chunk from the first shard the master hears about. Returns seconds taken."""
+    elapsed = cluster.await_condition(
+        lambda s: (s.get('ec_chunks', 0) >= chunks
+                   and s.get('ec_chunks_degraded') == 0
+                   and total(cluster, chunk_files) == 0),
+        timeout=120,
+        describe=lambda s: (f"ec_chunks={s.get('ec_chunks')} "
+                            f"degraded={s.get('ec_chunks_degraded')} "
+                            f"encodes_in_flight={s.get('ec_encodes_in_flight')} "
+                            f"whole replicas={total(cluster, chunk_files)}"))
+    return elapsed
+
+
 def test_a_cold_chunk_is_converted_to_shards(cluster):
     """The core of ADR-005: write, wait, and the chunk becomes k+m shards
     with no client involvement."""
@@ -78,10 +94,7 @@ def test_a_cold_chunk_is_converted_to_shards(cluster):
     assert client.create_file('/ec/cold.bin')
     assert client.write_file('/ec/cold.bin', payload, 0)
 
-    elapsed = cluster.await_condition(
-        lambda s: s.get('ec_chunks', 0) >= 1, timeout=90,
-        describe=lambda s: (f"ec_chunks={s.get('ec_chunks')} "
-                            f"encodes_in_flight={s.get('ec_encodes_in_flight')}"))
+    elapsed = await_converted(cluster)
     print(f'conversion to EC after going cold: {elapsed:.1f}s')
 
     assert total(cluster, shard_files) >= N_SHARDS
@@ -115,8 +128,7 @@ def test_data_is_byte_identical_after_conversion(cluster):
     assert client.write_file('/ec/verify.bin', payload, 0)
     assert client.read_file('/ec/verify.bin') == payload
 
-    cluster.await_condition(lambda s: s.get('ec_chunks', 0) >= 1, timeout=90)
-    time.sleep(5)      # let replicas retire
+    await_converted(cluster)
 
     fresh = cluster.client()
     assert fresh.read_file('/ec/verify.bin') == payload
@@ -141,7 +153,8 @@ def test_reads_keep_working_during_the_conversion_window(cluster):
                 failures += 1
         except Exception:
             failures += 1
-        if cluster.status().get('ec_chunks', 0) >= 1:
+        if (cluster.status().get('ec_chunks', 0) >= 1
+                and total(cluster, chunk_files) == 0):
             converted = True
             if reads > 8:
                 break
@@ -159,8 +172,7 @@ def test_survives_losing_m_shards(cluster):
     assert client.create_file('/ec/degraded.bin')
     assert client.write_file('/ec/degraded.bin', payload, 0)
 
-    cluster.await_condition(lambda s: s.get('ec_chunks', 0) >= 1, timeout=90)
-    time.sleep(5)
+    await_converted(cluster)
 
     holders = [p for p in cluster.chunkservers if shard_files(p)]
     assert len(holders) >= N_SHARDS, f'only {len(holders)} servers hold shards'
@@ -206,7 +218,7 @@ def test_storage_overhead_actually_drops(cluster):
     ratio_before = before['physical_bytes'] / max(before['logical_bytes'], 1)
     assert ratio_before == pytest.approx(3.0, abs=0.01)
 
-    cluster.await_condition(lambda s: s.get('ec_chunks', 0) >= 3, timeout=120)
+    await_converted(cluster, chunks=3)
 
     after = cluster.status()
     ratio_after = after['physical_bytes'] / max(after['logical_bytes'], 1)
@@ -224,8 +236,7 @@ def test_a_lost_shard_is_rebuilt(cluster):
     assert client.create_file('/ec/repair.bin')
     assert client.write_file('/ec/repair.bin', payload, 0)
 
-    cluster.await_condition(lambda s: s.get('ec_chunks', 0) >= 1, timeout=90)
-    time.sleep(5)
+    await_converted(cluster)
 
     holders = [p for p in cluster.chunkservers if shard_files(p)]
     victim = holders[0]
