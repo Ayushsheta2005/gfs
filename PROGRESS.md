@@ -10,7 +10,7 @@ cleanly after an interruption. Design rationale lives in `docs/adr/`.
 ## Phase 0 — Foundation
 
 - [x] **0.0 Environment**
-  - `.venv` (Python 3.9.6, grpcio 1.80.0, numpy 2.0.2, pytest)
+  - Python 3.9.6, grpcio 1.80.0, numpy 2.0.2, pytest
   - protobuf stubs regenerated
   - `gfs_config.py`: every tunable in one place, env-overridable so the
     benchmark suite can A/B a change without a rebuild
@@ -33,7 +33,7 @@ cleanly after an interruption. Design rationale lives in `docs/adr/`.
 
 ## Phase 1 — Erasure coding
 
-- [x] **1.1** Reed–Solomon over GF(2⁸), numpy-vectorized — 42 tests, exhaustive erasure patterns, 115 MB/s encode, 1.50× overhead
+- [x] **1.1** Reed–Solomon over GF(2⁸), numpy-vectorized — 42 tests, exhaustive erasure patterns, 1.50× overhead
 - [x] **1.2** EC storage mode — `ec_storage.py` + `ec_manager.py`, shards on distinct hosts, client degraded read
 - [x] **1.3** Hot→warm converter — replicas retired only after all k+m shards confirmed
 - [x] **1.4** Shard repair — rebuild one shard from k survivors, via the heartbeat queue
@@ -51,15 +51,14 @@ cleanly after an interruption. Design rationale lives in `docs/adr/`.
 - [x] **3.2** Concurrency sweep N = 1…32 processes — `bench/bench_concurrent.py`
 - [x] **3.4** Failover, chunkserver-loss recovery, EC conversion — measured in the e2e tests
 - [x] **3.5** A/B: cache on/off, oplog vs snapshot, group commit on/off
-- [ ] **3.3** 16-writer record-append contention — *not done*; the lease path
-      is exercised by the simulator but never benchmarked under contention
-- [ ] **3.6** Results table in the README — results are in `bench/results/*.json`
-      and summarised here, but the README still describes the old system
-- [ ] **3.6** Results → JSON + markdown → README
+- [ ] **3.3** 16-writer record-append contention — *not benchmarked*.
+      Correctness under contention is now tested (`tests/test_chunk_mutations.py`,
+      `tests/test_writes_e2e.py`); it was wrong before
+- [ ] **3.6** Results published with their raw JSON
 
 ## Throughout
 
-- [x] ADRs in `docs/adr/` — 11 records, one per decision
+- [x] ADRs in `docs/adr/`, one per decision
 - [x] `docs/INTERVIEW.md` — drill sheet
 - [x] `ada/` — setup, 4 SLURM jobs, multi-node runner (**not yet run**)
 - [ ] Optional, not done: FUSE mount, Prometheus/Grafana, rack-aware placement
@@ -70,43 +69,23 @@ Worth being able to name these; an interviewer who reads the code will find
 them anyway.
 
 1. **The metadata path is not consensus.** No replicated log, no majority ack
-   before reply. The simulator still loses acknowledged writes on ~1.2% of
-   fault schedules after both fixes. Porting the Raft implementation from the
-   sibling `raftkv` project is the real fix.
+   before reply. The simulator still loses an acknowledged write on 23 of
+   1000 fault schedules after all fixes.
 2. **Group commit is implemented but disabled**, because `commit()` runs
    under `metadata_lock` so no batch ever forms. Narrowing that lock is the
    clearest next optimisation for the master.
-3. **Record-append is untested under contention.** 16 concurrent appenders to
-   one file was planned (3.3) and never written.
-4. **The README still describes the pre-rebuild system**, including the
-   "Raft-like consensus" claim that ADR-007 contradicts.
-5. **Every number is single-machine over loopback.** The `ada/` scripts exist
-   to get honest multi-node figures and have not been run.
+3. **Every measurement is single-machine over loopback.** The `ada/` scripts
+   exist to get multi-node figures and have not been run.
 
----
-
-## Numbers so far
-
-| Measure | Before | After |
-|---|---|---|
-| Failover: leader SIGKILL → first successful write | ~5 s floor (election timeout) | **1.01 s** |
-| Node loss → replicas back at RF=3 | never (warn-only) | **10.1 s** |
-| Deleted file reclaimed from chunk server disk | never | within a heartbeat round |
-| Acknowledged metadata ops lost on master crash | up to 30 s worth | **0** |
-| Cold boot, 3 masters + 4 chunk servers | 20.5 s | **5.5 s** |
-| 1 GiB file, verified byte-for-byte | not measured | **76.5 MB/s** write, **230 MB/s** read |
-| Concurrent clients | not measured | **32/32**, **272 MB/s** aggregate |
-| Client cache | none | **80%** fewer master RPCs |
-| Namespace ops, durable | 320/s (not durable) | **377/s** |
-| Storage overhead after EC | 3.00× | **1.50×**, tolerating 3 losses vs 2 |
-| Cold chunk → erasure-coded | n/a | **7.1 s** |
-| Protocol safety violations / 500 fault schedules | 40 | **6** |
-| Tests | 1 ad-hoc script | **188 passing** |
+The README lists the known bugs. A table of performance figures stood here; it
+was removed because the raw results were not kept and the write path has since
+changed.
 
 ## Protocol bugs found by the simulator (Phase 2)
 
-Both confirmed and fixed in `master.py`, not just in the model. Full detail
-in [ADR-007](docs/adr/007-deterministic-simulation.md).
+Both confirmed and fixed in `master.py`, not just in the model. Current
+violation counts are in [ADR-007](docs/adr/007-deterministic-simulation.md),
+with a third bug that the model had missed.
 
 **A. Two primaries on one chunk.** A partitioned leader cannot learn it has
 been deposed, and kept granting write leases while the majority side elected
@@ -121,15 +100,6 @@ writes were acknowledged could win the next election and serve state missing
 them. Not really a bug so much as the absence of consensus — no replicated
 log, no majority ack before reply. Partially fixed with catch-up on
 promotion; the residual case is measured, not hidden.
-
-| Configuration | Violations / 500 seeds | durability | lease safety |
-|---|---|---|---|
-| baseline | **40** | 38 | 2 |
-| + catch-up on promotion | 10 | 8 | 2 |
-| + leader lease only | 32 | 32 | **0** |
-| + both | **6** | 6 | **0** |
-
-1000 seeds × 20 virtual seconds runs in **3.1 s** (~6500× speedup).
 
 ## Bugs found and fixed in the existing code
 

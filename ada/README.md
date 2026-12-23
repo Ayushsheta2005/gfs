@@ -52,8 +52,8 @@ cannot:
    on *different physical hosts*, so replication and the write pipeline pay
    actual network cost. Expect lower absolute throughput and a more honest
    number.
-2. **Enough cores to saturate.** The 32-client sweep plateaued at 272 MB/s
-   on the laptop, which is as likely to be client-side CPU contention as
+2. **Enough cores to saturate.** The 32-client sweep levels off on the
+   laptop, which is as likely to be client-side CPU contention as
    server-side. On a 40-core node the clients stop being the bottleneck.
 3. **Enough distinct hosts for erasure coding to mean something.** RS(6,3)
    needs 9 nodes holding one shard each for the durability claim to hold.

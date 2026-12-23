@@ -17,21 +17,24 @@ on a whiteboard and name what breaks at each step. Everything else follows.
    critically — **appends an operation-log record and fsyncs it before
    replying**. Returns the handle and the three locations.
 3. Client asks for a **lease**. Master picks one replica as **primary**,
-   bumps the chunk's **version number**, and grants for 60 s. Only one
-   primary at a time: that's what orders concurrent writes.
+   raises the chunk's **version number**, logs it, and grants for 60 s. The
+   newest version marks the current primary; chunk servers refuse older ones.
 4. Client **pushes the data along a chain** — client → nearest replica →
    next → next — not to all three in parallel. Data flow is decoupled from
    control flow so each machine's outbound bandwidth is used once.
    (`PushData`, GFS §3.1.)
 5. Once all three have the bytes buffered, client sends a **write request to
-   the primary only**. Primary assigns a serial number, applies locally,
-   forwards the order to secondaries. All apply in the same order.
-6. Primary acks; client tells the master the new size, which is another
-   fsync'd log record.
+   the primary only**. Primary takes the chunk's lock, assigns a serial
+   number, applies locally, forwards to the secondaries, waits for them, and
+   only then releases the lock. That lock is what makes the order the same
+   everywhere ([ADR-011](adr/011-mutation-order-and-fencing.md)).
+6. Primary acks if at least one of the two secondaries did; client tells
+   the master the new size, which is another fsync'd log record. If that call
+   fails, the write fails, because readers stop at the size the master knows.
 
-**Where it breaks:** a secondary that fails step 6 leaves the chunk
-*inconsistent* — the client retries. The master finds out at the next
-heartbeat and queues re-replication.
+**Where it breaks:** a secondary that misses step 5 while the other one
+acks is left behind. Nothing repairs it, and a reader may pick it. Known
+limitation; the paper has the client retry until all replicas agree.
 
 ---
 
@@ -42,7 +45,7 @@ heartbeat and queues re-replication.
   `test_acknowledged_creates_survive_leader_sigkill`.
 - The in-flight write fails. The client's `_execute_with_leader_failover`
   discovers the new leader and retries.
-- Measured failover: **1.0 s**. Floor is the election timeout (800–1600 ms).
+- Failover cannot be faster than the election timeout (800–1600 ms).
 - **Honest caveat:** a write acknowledged by the old leader alone, that no
   surviving peer ever received, *is lost*. See Q7.
 
@@ -57,10 +60,9 @@ Say this plainly, don't let them find it:
 > and no majority ack before replying to a client**. Metadata is synced to
 > peers best-effort. So failover can lose acknowledged writes.
 
-Then: *"I quantified it rather than guessing. My simulator loses writes on
-7.6% of fault schedules; catch-up on promotion cuts that to 1.6%, and only
-a real replicated log closes it. I implemented full Raft separately in my
-`raftkv` project — porting it here is the obvious next step."*
+Then: *"I quantified it rather than guessing. With the lease fixes on, my
+simulator loses acknowledged writes on 62 of 1000 fault schedules; catch-up on
+promotion cuts that to 23, and only a real replicated log closes it."*
 
 This answer is strictly better than claiming consensus and getting caught.
 
@@ -83,8 +85,7 @@ If they push on mechanics:
 > XOR, multiplication is done with log/antilog tables.
 
 **"Why systematic form?"** The first k shards are the input verbatim, so a
-read that lost nothing is a concatenation with no decode. That's the
-difference between **115 MB/s and 8–22 GB/s** on the common path.
+read that lost nothing is a concatenation with no decode.
 
 **"Why not just use a library?"** For a product I would — `pyeclib`/Jerasure
 are faster. I wrote it because the field arithmetic is the interesting part.
@@ -120,10 +121,16 @@ Lead with the simulator one — it's the best story.
 > any failure replays exactly. It appeared on seed 165; my shrinker reduced
 > 12 injected faults to **2**, and the trace shows 240 ms of overlap.
 >
-> Fixed with **leader leases**: a leader may only grant if a majority
+> (That trace is from the first version of the model, which used 0.5 s
+> leases.) Fixed with **leader leases**: a leader may only grant if a majority
 > confirmed it within 400 ms — comfortably under the 800 ms minimum election
 > timeout, so a partitioned leader stops granting *before* a replacement can
-> exist. Violations went from 2 per 500 schedules to 0.
+> exist.
+>
+> The follow-up is as good as the bug. The simulator was green, but it used
+> 0.5 s leases where production uses 60 s, so it could not see that a new
+> leader reused lease **versions**. With the real constant, about half of all
+> fault schedules failed. Fixed by starting versions from the term.
 
 Others, if asked for more: `move_path` crashed on any nested directory
 move; `master_lock` was commented out while three call sites used it; the
@@ -140,22 +147,24 @@ people who assembled something.
 > Metadata durability across failover. The oplog makes a *single* master
 > crash-safe, but the multi-master layer isn't consensus, so a write
 > acknowledged by a leader that then dies — with no peer having received it —
-> is gone. My simulator still hits that on about **1.2% of fault schedules**
-> after both fixes. I know the shape of the fix (majority ack before reply,
+> is gone. My simulator still hits that on **23 of 1000 fault schedules**
+> after all fixes. I know the shape of the fix (majority ack before reply,
 > i.e. a real replicated log); I haven't done it.
 
 Runner-up: **the EC conversion window**. If a chunk server crashes
-mid-encode, partial shards are left behind. Harmless — replicas are retained
-and the next attempt overwrites — but it's the code path I'd want fuzzed
-harder before trusting in production.
+mid-encode, partial shards are left behind, which is harmless. But if a client
+**overwrites the chunk while it is being encoded**, the overwrite can be lost:
+nothing compares versions before the replicas are dropped. That is why erasure
+coding is off by default. The fix is to record the version at encode time and
+abandon the conversion if it changed.
 
 ---
 
 ## 8. "Your group commit made it slower. Explain."
 
 > Standard WAL optimization: batch concurrent mutations into one fsync. I
-> implemented it, measured it, and it was **3× slower** — 124 ops/s versus
-> 377.
+> implemented it, measured it, and it was about **3× slower** on my laptop
+> (figures in ADR-002).
 >
 > The reason is specific to my master: `commit()` runs while holding
 > `metadata_lock`, so mutations are already serialized. Only one thread is
@@ -172,25 +181,21 @@ discipline to ship the slower-sounding-but-faster configuration.
 
 ---
 
-## 9. Numbers to know cold
+## 9. Numbers
 
 | | |
 |---|---|
-| 1 GiB write / read | 76.5 / 230 MB/s |
-| 32 concurrent clients | 32/32, 272 MB/s aggregate |
-| Failover | 1.0 s |
-| Node loss → RF=3 restored | 10.1 s |
-| Storage overhead, EC | 3.0× → 1.5×, 3 failures tolerated vs 2 |
-| RS encode / degraded decode / intact read | 115 / 115 MB/s / 8–22 GB/s |
-| Client cache | 80% fewer master RPCs |
-| Namespace ops | 377/s durable (vs 320/s non-durable before) |
-| Simulation | 1000 seeds × 20 virtual s in 3.1 s (~6500×) |
-| Safety violations / 500 schedules | 40 → 6 |
-| Tests | 188 |
+| Storage overhead, EC | 3.0× → 1.5×, 3 failures tolerated vs 2 (by construction) |
+| Simulation, 1000 fault schedules | 977 clean; 23 lose an acknowledged write; 0 lease violations |
+| Same, without term-based lease versions | 489 lease violations |
 
-**All measured on a laptop over loopback.** Say that unprompted — every
-"network" hop is a memory copy, so replication looks cheaper than it is. The
-Ada multi-node scripts exist to get honest numbers.
+Counts from the simulator are exact and repeatable: same seeds, same result.
+
+Throughput and latency figures were removed from this sheet. They came from
+one laptop over loopback, from before the write path was changed, and the raw
+results were not kept. Run `bench/` on a quiet machine before quoting any, and
+say "on my laptop, over loopback" when you do: every "network" hop is a memory
+copy, so replication looks cheaper than it is.
 
 ---
 
@@ -207,7 +212,9 @@ Ada multi-node scripts exist to get honest numbers.
 ## Things NOT to say
 
 - ❌ "It implements Raft consensus." It doesn't. See Q3.
-- ❌ "It's production-ready." It's a 10K-line study implementation in Python.
+- ❌ "It's production-ready." It's a course project in Python.
+- ❌ "I built it all." The base system came from the first commit's author; see
+  Credits in the README for which parts are mine.
 - ❌ Quoting throughput without saying it's single-machine loopback.
 - ❌ "It handles any number of failures." RS(6,3) handles 3. Be precise.
 - ❌ Claiming the simulator proves correctness. It tests the protocol *as

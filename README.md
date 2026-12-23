@@ -1,17 +1,30 @@
 # GFS
 
-A Python implementation of the ideas in the [Google File System paper](https://research.google/pubs/the-google-file-system/). It separates metadata management from chunk storage and provides a multi-master cluster, a client, and chunk servers that communicate over gRPC.
+A course project: a Python implementation of the ideas in the [Google File System paper](https://research.google/pubs/the-google-file-system/). It separates metadata management from chunk storage and provides a multi-master cluster, a client, and chunk servers that communicate over gRPC.
 
 ## Features
 
 - 64 MiB chunks and a hierarchical file namespace.
-- Multiple masters with leader election and client leader discovery.
-- Lease-ordered mutations, a checksummed operation log, and crash recovery.
+- Multiple masters with leader election and client leader discovery. Not Raft: see below.
+- An fsync'd operation log and checkpoints, so that a master restarts with everything it acknowledged.
+- Writes and record appends ordered by a leased primary; chunk versions fence off a primary that was replaced.
 - Three-way chunk replication by default, with automatic repair after chunk-server loss.
 - Optional Reed–Solomon erasure coding for cold chunks (`6+3` shards by default).
-- Client metadata caching and a deterministic simulator for exploring failures.
+- Client metadata caching, and a deterministic simulator for the election and lease protocol.
 
-**Consistency limitation:** master leader election is not a replicated consensus log. Metadata mutations are persisted locally before a master replies, but are not committed by a majority of masters. A master crash or failover can therefore lose acknowledged metadata operations in some failure schedules. See [ADR-007](docs/adr/007-deterministic-simulation.md) for the measured behavior and design details.
+## Known limitations
+
+**Acknowledged metadata can be lost on failover.** Leader election uses terms and majority votes, but there is no replicated log. A leader makes an operation durable on its own disk, replies, and pushes its state to the other masters without waiting for them. If it dies first, the operation is missing on the new leader. In particular, a leader that can reach no peer refuses write leases but still acknowledges namespace operations such as creating a file. See [ADR-007](docs/adr/007-deterministic-simulation.md).
+
+Also not solved:
+
+- **Votes are not written to disk.** A master that restarts within a term could vote twice.
+- **Overwriting a chunk while it is being erasure-coded can lose the overwrite.** The version is not checked again before the replicas are dropped. Erasure coding is off by default. Converted files are read-only, and deleting one leaves its shards on disk.
+- **Replica lists are not cleaned up.** A dead server stays in a chunk's locations after repair, which can make later writes to that chunk fail. A server that was away while a chunk changed is accepted back without comparing versions, so it can serve old data.
+- **Checksums are not verified on read**, so a corrupted replica is served as it is.
+- **No authentication, and chunk handles are not validated.** A crafted handle can reach files outside the storage directory. Run it only on a trusted network.
+- **A write succeeds with the primary and one of two secondaries.** The third replica is not repaired if it missed the write. See [ADR-011](docs/adr/011-mutation-order-and-fencing.md).
+- **On macOS `fsync` does not flush the drive's own cache**, so "durable" there means across a process crash, not a power cut.
 
 ## Requirements
 
@@ -47,7 +60,13 @@ Replace the example ports with the master addresses printed by `cluster.py`. The
 pytest -q
 ```
 
-The suite includes unit tests, real-process integration tests, crash/recovery scenarios, erasure-coding tests, and deterministic simulation tests.
+`pytest -q -m "not slow"` leaves out the tests that start real clusters and finishes in seconds. The full suite takes several minutes.
+
+`.github/workflows/tests.yml` runs the fast tests on every push. It was written and checked locally and has not run on GitHub yet.
+
+## Benchmarks
+
+`python bench/bench_concurrent.py` and the other scripts in `bench/` start their own local cluster and write JSON to `bench/results/`. Write and read throughput are reported separately. No results are quoted here: everything runs on one machine over loopback, so the numbers say little about a real network, and they depend heavily on what else the machine is doing.
 
 ## Configuration
 
@@ -73,3 +92,9 @@ The default storage mode is `replica`. Set `GFS_STORAGE_MODE=ec` to enable backg
 | `textfiles/DEPLOYMENT.md` | Deployment notes |
 
 For design rationale and known trade-offs, see [`docs/adr/README.md`](docs/adr/README.md), [`docs/INTERVIEW.md`](docs/INTERVIEW.md), and [`PROGRESS.md`](PROGRESS.md).
+
+## Credits
+
+The base system was imported in the first commit (`bc2d6f4`) by GitHub user [aditya-11-gaur](https://github.com/aditya-11-gaur): master, chunk server, client, leader election, chunk leases, and three-way replication with a pipelined data push.
+
+The later commits, by [Ayushsheta2005](https://github.com/Ayushsheta2005), added the operation log and checkpoints, re-replication and garbage collection, erasure coding, the client metadata cache, the simulator, the local cluster runner, the benchmarks, the tests in `tests/` and the design records, and then fixed the ordering, fencing and durability bugs described in ADR-001, ADR-007 and ADR-011.

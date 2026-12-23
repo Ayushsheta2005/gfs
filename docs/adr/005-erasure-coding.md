@@ -79,6 +79,17 @@ scale. Configurable via `GFS_EC_DATA_SHARDS` / `GFS_EC_PARITY_SHARDS`.
   well-known Reed–Solomon repair-bandwidth problem, and why research codes
   (LRC, regenerating codes) exist. Out of scope here; worth naming as the
   known limitation.
+- **Dropping the replicas is spread over several heartbeats**, and a chunk
+  server keeps reporting a replica until it has deleted it. The master must
+  not take that report as a location, or it sends readers to a copy that is
+  about to disappear. It remembers which chunks are retired
+  (`ECManager.retired`), and a client whose replicas all fail falls back to
+  the shards. This made reads fail about two seconds after a conversion.
+- **Not solved: a write during the conversion can be lost.** The version is
+  not compared before the replicas are dropped, so shards of the old contents
+  can replace a newer overwrite. Fix: record the version at encode time and
+  abandon the conversion if it has changed. Converted chunks are read-only,
+  and deleting a converted file leaves its shards on disk.
 - Two storage modes mean two code paths for read, repair and placement. Real
   added complexity, and the reason this is Phase 1 rather than Phase 0.
 
@@ -93,7 +104,7 @@ scale. Configurable via `GFS_EC_DATA_SHARDS` / `GFS_EC_PARITY_SHARDS`.
 | Simultaneous losses tolerated | **3** vs 2 for RF=3 |
 
 Note the last row: RS(6,3) survives *three* losses; 3× replication dies on
-its third. So this is strictly more durable at half the storage.
+its third. So it tolerates one more loss at half the storage.
 
 ## Bug found while building this
 

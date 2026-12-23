@@ -229,7 +229,6 @@ docker network create --driver bridge gfs-net
 2. **Resource Isolation**: Each machine dedicated to specific role
 3. **Network Flexibility**: Direct machine-to-machine communication
 4. **Scaling**: Easy to add new chunk servers
-5. **Production Ready**: No docker-compose dependency
 
 ## When to Use Docker Compose vs Direct Docker
 
@@ -240,7 +239,6 @@ docker network create --driver bridge gfs-net
 - Learning and experimentation
 
 **Use Direct Docker for:**
-- Production deployments
 - Multi-machine clusters
 - Serious performance testing
 - Real distributed systems

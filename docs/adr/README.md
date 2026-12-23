@@ -12,6 +12,10 @@ the questions that get asked about this system:
 5. **What it cost** — every choice gives something up. If an ADR lists no cost,
    it is not finished.
 
+Performance figures in these records come from one laptop over loopback, at the
+time each was written. The raw results were not kept, so treat them as the
+reason for a decision then, not as current numbers.
+
 | ADR | Decision |
 |-----|----------|
 | [001](001-operation-log.md) | Operation log + checkpoints instead of a periodic JSON snapshot |

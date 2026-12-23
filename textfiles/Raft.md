@@ -1,6 +1,6 @@
-### Leader Election: A Raft-Based Consensus Approach
+### Leader election
 
-This GFS implementation uses a Raft-like consensus algorithm to ensure high availability of the master node. If the current leader (primary master) fails, the remaining masters can automatically elect a new one without manual intervention, ensuring the file system remains operational.
+The masters elect a leader with terms, randomized timeouts and majority votes, as in Raft. That is the only part of Raft here: there is no replicated log, so this is not consensus on the metadata, and votes are not persisted. If the current leader (primary master) fails, the remaining masters can automatically elect a new one without manual intervention, ensuring the file system remains operational.
 
 #### Server States
 
