@@ -1843,6 +1843,13 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
 
             return resp
 
+    def _chunk_locations(self, chunk_handle):
+        """A chunk's replicas as sent to clients. Call with metadata_lock held."""
+        servers = self.master.chunk_servers
+        return [gfs_pb2.ChunkLocation(server_id=s, address=servers[s].address,
+                                      port=servers[s].port)
+                for s in self.master.chunks[chunk_handle].locations if s in servers]
+
     def AllocateChunk(self, request, context):
         """Allocate a new chunk for a file"""
         try:
@@ -1871,6 +1878,18 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                     message=f"File {normalized_filename} not found"
                 )
             
+            # Another client got here first (two appends that both saw the
+            # same last chunk full, or no chunk yet): share its chunk.
+            # Replacing it would orphan what that client writes.
+            allocated = self.master.files[normalized_filename].chunks
+            existing = (allocated[chunk_index]
+                        if chunk_index < len(allocated) else None)
+            if existing:
+                return gfs_pb2.AllocateChunkResponse(
+                    success=True,
+                    chunk_handle=gfs_pb2.ChunkHandle(handle=existing),
+                    locations=self._chunk_locations(existing))
+
             # Select chunk servers
             selected_servers = self.master.select_chunk_servers()
             if len(selected_servers) < REPLICATION_FACTOR:
@@ -1908,22 +1927,11 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                                chunk_handle=chunk_handle,
                                chunk_version=chunk_metadata.version)
             
-            # Prepare response
-            locations = []
-            for server_id in selected_servers:
-                if server_id in self.master.chunk_servers:
-                    server = self.master.chunk_servers[server_id]
-                    locations.append(gfs_pb2.ChunkLocation(
-                        server_id=server_id,
-                        address=server.address,
-                        port=server.port
-                    ))
-            
             self.master.logger.info(f"Allocated chunk {chunk_handle} for file {normalized_filename}")
             return gfs_pb2.AllocateChunkResponse(
                 success=True,
                 chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
-                locations=locations
+                locations=self._chunk_locations(chunk_handle)
             )
 
     # def Heartbeat(self, request, context):
@@ -2607,12 +2615,15 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 if chunk_handle in file_metadata.chunks:
                     chunk_index = file_metadata.chunks.index(chunk_handle)
                     
-                    # Calculate new file size
+                    # The file ends where its last written chunk ends. Not
+                    # the sum of the sizes: every chunk before the last
+                    # occupies CHUNK_SIZE of the file's offsets, also one that
+                    # a record append left short or that was never written.
                     total_size = 0
                     for i, ch_handle in enumerate(file_metadata.chunks):
-                        if ch_handle and ch_handle in self.master.chunks:
-                            chunk_obj = self.master.chunks[ch_handle]
-                            total_size += chunk_obj.size
+                        chunk_obj = self.master.chunks.get(ch_handle)
+                        if chunk_obj and chunk_obj.size:
+                            total_size = i * CHUNK_SIZE + chunk_obj.size
                     
                     file_metadata.size = total_size
                     file_metadata.modified_time = time.time()

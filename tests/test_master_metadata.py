@@ -61,6 +61,18 @@ def test_overwriting_the_start_of_a_chunk_does_not_shrink_the_file(leader, tmp_p
     assert make_master(tmp_path).files['/a'].size == 1000
 
 
+def test_file_size_counts_padded_and_missing_chunks_as_full(leader):
+    """A read turns a file offset into chunk index offset // CHUNK_SIZE. When
+    an append does not fit, the primary pads the chunk to the end on disk,
+    and the master is not told. Adding up recorded chunk sizes then gave a
+    file size that cut off the end of the next chunk's data."""
+    _, last = add_file_with_chunks(leader, '/log', [M.CHUNK_SIZE - 7, 0])
+
+    update_chunk_size(leader, last, 100)
+
+    assert leader.files['/log'].size == M.CHUNK_SIZE + 100
+
+
 # ------------------------------------------------------------------- locks
 def test_a_status_request_during_a_metadata_sync_does_not_deadlock(tmp_path):
     """A follower's SyncMetadata holds state_lock and wants metadata_lock.

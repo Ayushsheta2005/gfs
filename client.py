@@ -861,6 +861,10 @@ class MultiMasterGFSClient:
                 if chunk_data is None:
                     self.logger.error(f"Failed to read chunk {chunk_index} of file {filename}")
                     return None
+                if chunk_index < end_chunk:
+                    # A chunk that ends early inside the file is a hole.
+                    # Keep the bytes after it at their own offsets.
+                    chunk_data = chunk_data.ljust(read_length, b'\x00')
 
             result_data += chunk_data
             current_offset += len(chunk_data)

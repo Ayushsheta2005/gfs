@@ -120,3 +120,16 @@ def test_a_retired_replica_is_deleted_even_if_the_first_order_was_lost(converted
     heartbeat(servicer, 'cs0', [handle], shards=mine)
     again = heartbeat(servicer, 'cs0', [handle], shards=mine)
     assert [h.handle for h in again.chunks_to_delete] == [handle]
+
+
+def test_two_clients_allocating_the_same_chunk_get_the_same_one(servicer):
+    """Two first appends to an empty file both see no chunks and both ask for
+    index 0. The second answer used to replace the first in the file's chunk
+    list, and everything written to the first chunk was orphaned."""
+    first = allocate(servicer)
+    second = servicer.AllocateChunk(
+        pb.AllocateChunkRequest(filename='/f', chunk_index=0), None)
+    assert second.success
+    assert second.chunk_handle.handle == first
+    assert {l.server_id for l in second.locations} == set(SERVERS)
+    assert servicer.master.files['/f'].chunks == [first]
