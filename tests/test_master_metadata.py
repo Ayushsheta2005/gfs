@@ -83,3 +83,159 @@ def test_a_status_request_during_a_metadata_sync_does_not_deadlock(tmp_path):
     with m.state_lock:              # what SyncMetadata holds at this point
         syncing.set()
         assert answered.wait(3), 'is_leader() blocked on state_lock'
+
+
+# ------------------------------------------------ checkpoint vs. live traffic
+class Crash(BaseException):
+    """The process dies here. Not an Exception, so no handler swallows it."""
+
+
+def crash_when(monkeypatch, target, name, before=None, after=None):
+    """Make target.name die just before, or just after, a matching call."""
+    real = getattr(target, name)
+
+    def wrapper(*args, **kwargs):
+        if before and before(*args):
+            raise Crash
+        result = real(*args, **kwargs)
+        if after and after(*args):
+            raise Crash
+        return result
+    monkeypatch.setattr(target, name, wrapper)
+
+
+def is_segment(src, dst=None):
+    return os.path.basename(dst or src).startswith('oplog.0')
+
+
+def is_checkpoint(src, dst):
+    return os.path.basename(dst).startswith('checkpoint.')
+
+
+# Every step of write_checkpoint(), in order.
+CRASH_POINTS = {
+    'log about to be rotated': lambda mp, m: crash_when(
+        mp, os, 'rename', before=is_segment),
+    'log rotated, no new log yet': lambda mp, m: crash_when(
+        mp, os, 'rename', after=is_segment),
+    'log rotated, checkpoint not started': lambda mp, m: crash_when(
+        mp, m.checkpoints, 'write', before=lambda *a: True),
+    'checkpoint written, not renamed into place': lambda mp, m: crash_when(
+        mp, os, 'rename', before=is_checkpoint),
+    'checkpoint in place, old log not deleted': lambda mp, m: crash_when(
+        mp, os, 'remove', before=is_segment),
+    'old log deleted': lambda mp, m: crash_when(
+        mp, os, 'remove', after=is_segment),
+}
+
+
+def create(m, name):
+    r = M.MasterServiceServicer(m).CreateFile(pb.CreateFileRequest(filename=name), None)
+    assert r.success, r.message
+
+
+def namespace(m):
+    return ({n: (f.size, list(f.chunks)) for n, f in m.files.items()},
+            set(m.directories), {h: (c.version, c.size) for h, c in m.chunks.items()})
+
+
+def history(m):
+    """Records after a checkpoint that give a wrong answer if they are applied
+    twice: /a is moved to /b and then recreated, so a second replay moves the
+    *new*, empty /a over /b."""
+    create(m, '/a')
+    m.chunks['chunk_1'] = M.ChunkMetadata('chunk_1', 1, set())
+    m.files['/a'].chunks.append('chunk_1')
+    m.commit(M.OP_ALLOCATE_CHUNK, filename='/a', chunk_index=0,
+             chunk_handle='chunk_1', chunk_version=1)
+    update_chunk_size(m, 'chunk_1', 100)
+    m.write_checkpoint()
+    ok, message = m.move_path('/a', '/b')
+    assert ok, message
+    create(m, '/a')
+
+
+@pytest.mark.parametrize('point', CRASH_POINTS)
+def test_nothing_is_lost_or_replayed_twice_wherever_a_checkpoint_crashes(
+        leader, tmp_path, monkeypatch, point):
+    history(leader)
+    m = leader
+    for attempt in range(2):        # the second crash meets the first's leftovers
+        expected = namespace(m)
+        with monkeypatch.context() as mp:
+            CRASH_POINTS[point](mp, m)
+            with pytest.raises(Crash):
+                m.write_checkpoint()
+        m = make_master(tmp_path)
+        assert namespace(m) == expected
+        m.state = M.MasterState.LEADER
+        create(m, f'/later{attempt}')
+
+    expected = namespace(m)
+    m.write_checkpoint()
+    m.oplog.close()
+    assert namespace(make_master(tmp_path)) == expected
+
+
+def test_an_operation_committed_while_a_checkpoint_is_written_survives(
+        leader, tmp_path, monkeypatch):
+    """The checkpoint is written outside metadata_lock so that it does not
+    stall clients. Whatever they commit meanwhile is in neither the snapshot
+    nor, once the old log is dropped, anywhere else -- unless it went to a
+    new log."""
+    create(leader, '/before')
+    real = leader.checkpoints.write
+
+    def slow_write(number, snap):
+        t = threading.Thread(target=create, args=(leader, '/during'))
+        t.start()
+        t.join(5)
+        assert not t.is_alive(), 'a client write was blocked by the checkpoint'
+        return real(number, snap)
+
+    monkeypatch.setattr(leader.checkpoints, 'write', slow_write)
+    assert leader.write_checkpoint()
+    leader.oplog.close()
+
+    assert set(make_master(tmp_path).files) == {'/before', '/during'}
+
+
+def test_a_failed_checkpoint_loses_nothing(leader, tmp_path, monkeypatch):
+    """Disk full, say. The sealed log is then the only copy of its records,
+    and the next successful checkpoint has to cover it."""
+    create(leader, '/one')
+    with monkeypatch.context() as mp:
+        def full(*a):
+            raise OSError('no space left on device')
+        mp.setattr(leader.checkpoints, 'write', full)
+        with pytest.raises(OSError):
+            leader.write_checkpoint()
+    create(leader, '/two')
+    assert set(make_master(tmp_path).files) == {'/one', '/two'}
+
+    leader.write_checkpoint()
+    leader.oplog.close()
+    assert set(make_master(tmp_path).files) == {'/one', '/two'}
+    assert not leader.oplog.sealed_segments()
+
+
+def test_a_sync_does_not_hold_metadata_lock_while_waiting_to_checkpoint(tmp_path):
+    """write_checkpoint() takes _checkpoint_lock, then metadata_lock. A sync
+    that asked for _checkpoint_lock with metadata_lock in hand would deadlock
+    with a checkpoint still running from this node's time as leader."""
+    m = make_master(tmp_path, peers=['127.0.0.1:1', '127.0.0.1:2'])
+    m.current_term, m.leader_id = 1, 'm1'
+    election = M.MasterElectionServiceServicer(m)
+    request = pb.SyncMetadataRequest(master_id='m1', term=1, version=50,
+                                     metadata_json='{"files": {}}')
+    with m._checkpoint_lock:        # what a running checkpoint holds
+        t = threading.Thread(target=election.SyncMetadata, args=(request, None),
+                             daemon=True)
+        t.start()
+        t.join(1)
+        assert m.metadata_version == 50, 'sync was not applied'
+        free = m.metadata_lock.acquire(timeout=2)
+        if free:
+            m.metadata_lock.release()
+    t.join(5)
+    assert free, 'metadata_lock held while waiting for _checkpoint_lock'

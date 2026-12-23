@@ -2,6 +2,7 @@
 
 import grpc
 from concurrent import futures
+import itertools
 import threading
 import time
 import logging
@@ -467,7 +468,7 @@ class MultiMasterGFS:
                 cd.pop('lease_expiry', None)
                 self.chunks[handle] = ChunkMetadata(**cd)
             self.metadata_version = version
-            self.persist_synced_state()
+        self.persist_synced_state()
 
     def send_heartbeats_to_peers(self):
         """Send heartbeats to all peers as leader"""
@@ -855,7 +856,14 @@ class MultiMasterGFS:
         self.current_term = max(self.current_term, snap.get('term', 0))
 
     def write_checkpoint(self) -> bool:
-        """Checkpoint, then truncate the log it covers."""
+        """Checkpoint, then delete the log it covers.
+
+        The snapshot and the log rotation happen under one hold of
+        metadata_lock, so every record is either in the snapshot or in the
+        new log. The slow part, writing the checkpoint, needs no lock.
+
+        Do not call this with metadata_lock held: _checkpoint_lock comes first.
+        """
         if not self.durable:
             return False
         with self._checkpoint_lock:
@@ -863,12 +871,13 @@ class MultiMasterGFS:
                 snap = self._snapshot_state()
                 self.checkpoint_number += 1
                 number = self.checkpoint_number
+                self.oplog.rotate(number)
             self.checkpoints.write(number, snap)
             # Safe only because the checkpoint is already fsync'd and renamed.
-            self.oplog.reset()
+            self.oplog.drop_segments(number)
             self.logger.info(
                 f'checkpoint {number} written '
-                f'({len(snap["files"])} files, {len(snap["chunks"])} chunks); oplog truncated')
+                f'({len(snap["files"])} files, {len(snap["chunks"])} chunks); old log deleted')
             return True
 
     def persist_synced_state(self):
@@ -927,8 +936,21 @@ class MultiMasterGFS:
                 self.logger.info(
                     f'migrated legacy metadata.json: {len(self.files)} files')
 
+        # Left behind by a crash between rotating the log and finishing the
+        # checkpoint. Numbering must continue after them, or the next
+        # rotation would overwrite one.
+        segments = self.oplog.sealed_segments()
+        if segments:
+            self.checkpoint_number = max(self.checkpoint_number, segments[-1][0])
+
         replayed = 0
-        for rec in self.oplog.replay(tolerate_tail=True):
+        logs = [self.oplog.replay(tolerate_tail=False, path=p) for _, p in segments]
+        for rec in itertools.chain(*logs, self.oplog.replay(tolerate_tail=True)):
+            # Already in the checkpoint, if the crash came after it was
+            # written but before the old log was deleted. Applying a move or
+            # a create twice would corrupt the namespace.
+            if rec.get('version', self.metadata_version + 1) <= self.metadata_version:
+                continue
             self.apply_record(rec)
             replayed += 1
 
@@ -2733,10 +2755,10 @@ class MasterElectionServiceServicer(gfs_pb2_grpc.MasterElectionServiceServicer):
                             self.master.chunks[handle] = ChunkMetadata(**chunk_data)
                         
                         self.master.metadata_version = version
-                        self.master.metadata_version = version
-                        # A follower must make synced state durable too: if it wins the
-                        # next election it serves this state as authoritative. ADR-001.
-                        self.master.persist_synced_state()
+
+                    # A follower must make synced state durable too: if it wins the
+                    # next election it serves this state as authoritative. ADR-001.
+                    self.master.persist_synced_state()
                     
                     self.master.logger.info(f"Synced metadata from leader, version {version}")
                     

@@ -291,7 +291,7 @@ def test_no_partial_checkpoint_is_ever_visible(tmp_path):
 
 
 # ------------------------------------------------- checkpoint + log together
-def test_reset_after_checkpoint_bounds_replay(tmp_path):
+def test_rotation_at_a_checkpoint_bounds_replay(tmp_path):
     """The point of checkpointing: recovery replays the tail, not all history."""
     logp = str(tmp_path / 'oplog.bin')
     log = OperationLog(logp, group_commit_ms=0)
@@ -301,8 +301,9 @@ def test_reset_after_checkpoint_bounds_replay(tmp_path):
         log.append(OP_CREATE_FILE, filename=f'/f{i}')
     assert log.records_since_checkpoint == 100
 
+    log.rotate(1)
     store.write(1, {'files': [f'/f{i}' for i in range(100)]})
-    log.reset()
+    log.drop_segments(1)
     assert log.records_since_checkpoint == 0
 
     log.append(OP_CREATE_FILE, filename='/after')

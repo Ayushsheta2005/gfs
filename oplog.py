@@ -61,6 +61,15 @@ class CorruptRecord(Exception):
     pass
 
 
+def fsync_dir(path: str):
+    """Make a rename or create inside `path` survive a crash."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 # --------------------------------------------------------------------------
 # Append-only log
 # --------------------------------------------------------------------------
@@ -151,17 +160,20 @@ class OperationLog:
     def _count_records(self) -> int:
         return sum(1 for _ in self.replay(tolerate_tail=True))
 
-    def replay(self, tolerate_tail: bool = True) -> Iterator[dict]:
-        """Yield every intact record in order.
+    def replay(self, tolerate_tail: bool = True,
+               path: Optional[str] = None) -> Iterator[dict]:
+        """Yield every intact record in order, from oplog.bin or from the
+        sealed segment at `path`.
 
         A short read or bad CRC at the end is a crash that happened mid-append;
         that is expected, and we stop there. The same damage in the *middle* of
         the file is real corruption and raises.
         """
-        if not os.path.exists(self.path):
+        path = path or self.path
+        if not os.path.exists(path):
             return
-        size = os.path.getsize(self.path)
-        with open(self.path, 'rb') as f:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
             while True:
                 offset = f.tell()
                 header = f.read(_HEADER_SIZE)
@@ -225,18 +237,52 @@ class OperationLog:
         return actual - good_end
 
     # -------------------------------------------------------------- rotate
-    def reset(self):
-        """Empty the log. Only safe immediately after a checkpoint that
-        covers everything in it."""
+    # A checkpoint takes the log over in two steps, so that it can be written
+    # without stopping the clients:
+    #
+    #   rotate(n)          under the master's lock, together with the snapshot:
+    #                      oplog.bin -> oplog.<n>.bin, new empty oplog.bin
+    #   (checkpoint n is written and fsync'd, no lock held)
+    #   drop_segments(n)   only now is the sealed log redundant
+    #
+    # Recovery replays whatever sealed segments are left, then oplog.bin.
+
+    def _segment_path(self, number: int) -> str:
+        stem, ext = os.path.splitext(self.path)
+        return f'{stem}.{number:012d}{ext}'
+
+    def sealed_segments(self) -> List[Tuple[int, str]]:
+        """Logs sealed by rotate() whose checkpoint never completed, oldest first."""
+        directory = os.path.dirname(os.path.abspath(self.path))
+        stem, ext = os.path.splitext(os.path.basename(self.path))
+        out = []
+        for name in os.listdir(directory):
+            number = name[len(stem) + 1:-len(ext)]
+            if name.startswith(stem + '.') and name.endswith(ext) and number.isdigit():
+                out.append((int(number), os.path.join(directory, name)))
+        return sorted(out)
+
+    def rotate(self, number: int):
+        """Seal the log so far as segment `number` and continue in a new one."""
         with self._lock:
+            if self.records_since_checkpoint == 0:
+                return
+            self._f.flush()
+            os.fsync(self._f.fileno())
             self._f.close()
-            with open(self.path, 'wb') as f:
-                f.flush()
-                os.fsync(f.fileno())
+            os.rename(self.path, self._segment_path(number))
             self._f = open(self.path, 'ab', buffering=0)
-            self._durable_seq = 0
-            self._queued_seq = 0
+            fsync_dir(os.path.dirname(os.path.abspath(self.path)))
+            self._durable_seq = self._queued_seq     # all fsync'd just above
+            self._commit_cv.notify_all()
             self.records_since_checkpoint = 0
+
+    def drop_segments(self, through: int):
+        """Delete sealed logs up to `through`. Only safe once a checkpoint
+        numbered `through` or higher is durable."""
+        for number, path in self.sealed_segments():
+            if number <= through:
+                os.remove(path)
 
     def close(self):
         with self._lock:
@@ -321,11 +367,7 @@ class CheckpointStore:
         os.rename(tmp, final)
 
         # Without this the rename itself can be lost on power failure.
-        dir_fd = os.open(self.dir, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        fsync_dir(self.dir)
 
         self._prune()
         return final

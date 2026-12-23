@@ -67,7 +67,27 @@ u32 payload_len | u32 crc32(payload) | payload (JSON)
 
 `commit()` appends and fsyncs **before** the handler returns. Checkpoints are
 written every `CHECKPOINT_EVERY_OPS` mutations, atomically (temp file → fsync
-→ `os.rename` → fsync the directory), after which the log is truncated.
+→ `os.rename` → fsync the directory).
+
+**Handing the log over to a checkpoint** takes two steps, so that clients are
+not stopped while the checkpoint file is written:
+
+1. Under one hold of `metadata_lock`: copy the state, and rename `oplog.bin`
+   to a sealed `oplog.<n>.bin`, starting a new empty `oplog.bin`.
+2. Without the lock: write checkpoint `n`. Only when it is durable, delete the
+   sealed log.
+
+Every record is therefore either in the snapshot or in the new log. The first
+version copied the state under the lock but emptied the log after releasing
+it, so an operation committed in between was in neither: acknowledged, then
+gone after a crash.
+
+Recovery loads the newest checkpoint, then replays any sealed logs and then
+`oplog.bin`, skipping records whose version the checkpoint already covers. The
+skip matters when the crash falls between writing the checkpoint and deleting
+the sealed log: replaying "move /a to /b, create /a" twice would overwrite
+`/b`. `tests/test_master_metadata.py` crashes at each of the six steps, twice
+in a row.
 
 **Records store the effect, not the request.** `DeleteDirectory` logs the
 actual list of paths removed rather than `{"path": "/a", "recursive": true}`.
@@ -77,6 +97,9 @@ between.
 
 ### Rejected alternatives
 
+- **Holding `metadata_lock` for the whole checkpoint.** Two lines instead of
+  forty, and equally correct. Rejected because every client operation would
+  wait for the JSON encoding and the fsync of the entire namespace.
 - **Logging the request and re-running the handler on replay.** Compact, and
   how a state machine replication system normally does it — but it makes every
   handler a replay-correctness hazard: any nondeterminism (a timestamp, a
