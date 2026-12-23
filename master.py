@@ -185,6 +185,7 @@ class MultiMasterGFS:
         self.chunk_servers: Dict[str, ChunkServerInfo] = {}
         
         # Thread safety
+        self.catching_up_in_term = None  # set while a new leader catches up
         self.metadata_lock = threading.RLock()
         self.state_lock = threading.RLock()
         
@@ -368,8 +369,14 @@ class MultiMasterGFS:
                     
                     # Check if we have majority
                     total_nodes = len(self.peers) + 1  # +1 for self
-                    if len(self.votes_received) > total_nodes // 2:
-                        self.become_leader()
+                    won = len(self.votes_received) > total_nodes // 2
+                else:
+                    won = False
+
+            # Not under state_lock: this makes RPCs, and the heartbeats that
+            # keep the other masters from calling an election need the lock.
+            if won:
+                self.become_leader()
                         
         except Exception as e:
             self.logger.debug(f"Vote request to {peer_id} failed: {e}")
@@ -380,6 +387,8 @@ class MultiMasterGFS:
             if self.state != MasterState.CANDIDATE:
                 return
                 
+            term = self.current_term
+            self.catching_up_in_term = term      # see is_leader()
             self.state = MasterState.LEADER
             self.leader_id = self.master_id
             # Winning an election means majority contact as of now.
@@ -388,13 +397,17 @@ class MultiMasterGFS:
 
             self.logger.info(f"Became leader for term {self.current_term}")
 
-        # Outside the state lock: this makes RPCs and must not block the
-        # election machinery.
-        self.catch_up_from_peers()
-
-        with self.state_lock:
             # Send immediate heartbeats to establish leadership
             self.send_heartbeats_to_peers()
+
+        # Outside the state lock: this makes RPCs and must not block the
+        # election machinery.
+        try:
+            self.catch_up_from_peers()
+        finally:
+            with self.state_lock:
+                if self.catching_up_in_term == term:
+                    self.catching_up_in_term = None
 
     def catch_up_from_peers(self):
         """Adopt any peer's metadata that is newer than ours, before serving.
@@ -593,13 +606,18 @@ class MultiMasterGFS:
                     self.send_heartbeats_to_peers()
 
     def is_leader(self) -> bool:
-        """Check if this master is the current leader.
+        """Check if this master is the current leader and ready to serve.
+
+        A new leader first fetches newer state from its peers. Until then it
+        sends heartbeats but turns clients away: what they wrote now would be
+        overwritten by that state.
 
         Deliberately without state_lock: callers often hold metadata_lock,
         and SyncMetadata takes the two in the other order (state, then
-        metadata). Reading one attribute needs no lock.
+        metadata). Reading attributes needs no lock.
         """
-        return self.state == MasterState.LEADER
+        return (self.state == MasterState.LEADER
+                and self.catching_up_in_term != self.current_term)
 
     def get_leader_info(self) -> Optional[Dict]:
         """Get information about the current leader"""

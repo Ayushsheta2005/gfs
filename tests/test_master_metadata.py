@@ -251,3 +251,43 @@ def test_a_sync_does_not_hold_metadata_lock_while_waiting_to_checkpoint(tmp_path
             m.metadata_lock.release()
     t.join(5)
     assert free, 'metadata_lock held while waiting for _checkpoint_lock'
+
+
+def test_a_new_leader_keeps_its_heartbeats_going_but_waits_to_serve(tmp_path, monkeypatch):
+    """Catching up asks every peer, and a frozen one takes 2 s not to answer.
+
+    Holding state_lock that long stopped the new leader's own heartbeats, so
+    the other master called an election, won, and did the same: leadership
+    went back and forth for as long as the old leader stayed frozen. Serving
+    clients, on the other hand, does have to wait: what they write now would
+    be overwritten by the newer state being fetched.
+    """
+    m = make_master(tmp_path, peers=['127.0.0.1:1', '127.0.0.1:2'])
+    m.state, m.current_term = M.MasterState.CANDIDATE, 5
+    m.votes_received = {m.master_id}
+    probing, answer = threading.Event(), threading.Event()
+    monkeypatch.setattr(m, 'catch_up_from_peers',
+                        lambda: (probing.set(), answer.wait(10)))
+
+    class Voter:
+        def RequestVote(self, request, timeout):
+            return pb.ElectionResponse(vote_granted=True, term=5)
+
+        def SendHeartbeat(self, request, timeout):
+            return pb.MasterHeartbeatResponse(success=True, term=5)
+    monkeypatch.setattr(m, 'connect_to_peer', lambda peer_id: Voter())
+
+    peer = next(iter(m.peers))
+    t = threading.Thread(target=m._request_vote_from_peer, args=(peer,), daemon=True)
+    t.start()
+    assert probing.wait(5)
+    free = m.state_lock.acquire(timeout=1)
+    if free:
+        m.state_lock.release()
+    served = m.is_leader()
+    answer.set()
+    t.join(5)
+
+    assert free, 'state_lock held while catching up'
+    assert not served, 'served clients before catching up'
+    assert m.is_leader()
