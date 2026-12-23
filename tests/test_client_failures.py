@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import grpc  # noqa: E402
 
 import client as C  # noqa: E402
+import gfs_pb2 as pb  # noqa: E402
 
 
 def make_client(monkeypatch):
@@ -36,3 +37,74 @@ def test_a_read_falls_back_to_shards_when_every_replica_fails(monkeypatch):
     monkeypatch.setattr(client, '_read_chunk_ec', lambda h, o, n: b'shard')
 
     assert client.read_chunk('chunk_x', 0, 5) == b'shard'
+
+
+# ------------------------------------------------------- the size update
+class Reply:
+    def __init__(self, **fields):
+        self.__dict__.update({'success': True, 'message': '', **fields})
+
+
+class FakeServers:
+    """Master and chunk server in one: everything succeeds except the size
+    update, which answers whatever `size_replies` says, in order."""
+
+    def __init__(self, size_replies):
+        self.size_replies = list(size_replies)
+
+    def RequestLease(self, request, **kw):
+        loc = pb.ChunkLocation(server_id='cs0', address='127.0.0.1', port=1)
+        return Reply(primary_server='cs0', locations=[loc], chunk_version=1)
+
+    def PushData(self, request, **kw):
+        return Reply(pipeline_complete=True)
+
+    def WriteChunk(self, request, **kw):
+        return Reply()
+
+    def AppendChunk(self, request, **kw):
+        return Reply(offset=0)
+
+    def UpdateChunkSize(self, request, **kw):
+        reply = self.size_replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+class Unavailable(grpc.RpcError):
+    def code(self):
+        return grpc.StatusCode.UNAVAILABLE
+
+
+def write_and_append(monkeypatch, size_replies):
+    results = []
+    for operation in ('write', 'append'):
+        client = make_client(monkeypatch)
+        client.current_leader = 'leader'
+        servers = FakeServers(size_replies)
+        monkeypatch.setattr(client, 'get_master_stub', lambda a, s=servers: s)
+        monkeypatch.setattr(client, 'get_chunk_server_stub', lambda a, p, s=servers: s)
+        monkeypatch.setattr(client, 'discover_leader', lambda c=client, **kw: (
+            setattr(c, 'current_leader', 'leader') or True))
+        if operation == 'write':
+            results.append(client._write_chunk_with_lease('chunk_x', 0, b'data', []))
+        else:
+            results.append(client._record_append_with_lease('chunk_x', b'data', [], '/f', 0) >= 0)
+    return results
+
+
+def test_a_write_whose_size_update_is_refused_is_not_reported_as_success(monkeypatch):
+    """Readers stop at the size the master knows. Data it was never told
+    about is unreadable, so 'success' would be a lie."""
+    refused = [Reply(success=False, message='Chunk chunk_x not found')] * 9
+    assert write_and_append(monkeypatch, refused) == [False, False]
+
+
+def test_the_size_update_is_retried_on_the_next_leader(monkeypatch):
+    """The leader dying between the data write and the size update is a
+    failover, not a reason to fail the write."""
+    replies = [Unavailable(),
+               Reply(success=False, message='Not the leader master, please retry with the leader'),
+               Reply()]
+    assert write_and_append(monkeypatch, replies) == [True, True]

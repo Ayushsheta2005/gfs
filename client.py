@@ -1566,6 +1566,29 @@ class MultiMasterGFSClient:
             )
         )
 
+    def _update_chunk_size(self, chunk_handle: str, size: int) -> bool:
+        """Tell the master how far a chunk now reaches, on whichever master
+        leads. The last step of a write, and part of it: readers stop at the
+        size the master knows, so a write it never heard of has not succeeded.
+        """
+        def _update_chunk_size_op(stub):
+            response = stub.UpdateChunkSize(
+                gfs_pb2.UpdateChunkSizeRequest(
+                    chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
+                    size=size),
+                timeout=10.0)
+            if not response.success and "Not the leader" in response.message:
+                raise Exception(response.message)     # find the leader, try again
+            if not response.success:
+                self.logger.error(f"Size update of {chunk_handle} refused: {response.message}")
+            return response.success
+
+        try:
+            return self._execute_with_leader_failover(_update_chunk_size_op)
+        except Exception as e:
+            self.logger.error(f"Data written to {chunk_handle}, but its size update failed: {e}")
+            return False
+
     def _write_chunk_with_lease(self, chunk_handle: str, offset: int, data: bytes, locations: List[dict]) -> bool:
         """Write data to chunk following proper GFS protocol with pipelined data push.
         
@@ -1721,23 +1744,7 @@ class MultiMasterGFSClient:
                 )
                 if write_response.success:
                     self.logger.info(f"✅ WRITE SUCCESS: Primary {primary_server} applied write using data_id: {data_id}")
-                    new_size = offset + len(data)
-                    try:
-                        size_response = leader_stub.UpdateChunkSize(
-                            gfs_pb2.UpdateChunkSizeRequest(
-                                chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
-                                size=new_size
-                            )
-                        )
-                        if size_response.success:
-                            self.logger.info(f"✅ SIZE UPDATE: Chunk {chunk_handle} size updated to {new_size} bytes")
-                            return True
-                        else:
-                            self.logger.warning(f"Write succeeded but size update failed: {size_response.message}")
-                            return True
-                    except Exception as e:
-                        self.logger.warning(f"Failed to update chunk size: {e}")
-                        return True
+                    return self._update_chunk_size(chunk_handle, offset + len(data))
                 else:
                     self.logger.error(f"❌ WRITE FAILED: Primary {primary_server} rejected write: {write_response.message}")
                     if "No cached data found" in write_response.message:
@@ -1895,19 +1902,8 @@ class MultiMasterGFSClient:
                     self.logger.info(f"✅ RECORD APPEND SUCCESS: offset={append_offset}")
                     
                     # Update master with new chunk size
-                    new_size = append_offset + len(data)
-                    try:
-                        size_response = leader_stub.UpdateChunkSize(
-                            gfs_pb2.UpdateChunkSizeRequest(
-                                chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
-                                size=new_size
-                            )
-                        )
-                        if size_response.success:
-                            self.logger.info(f"✅ Chunk size updated to {new_size}")
-                    except Exception as e:
-                        self.logger.warning(f"Failed to update chunk size: {e}")
-                    
+                    if not self._update_chunk_size(chunk_handle, append_offset + len(data)):
+                        return -1
                     return append_offset
                 else:
                     # Check if chunk is full (need to retry with next chunk)
