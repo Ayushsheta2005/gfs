@@ -2032,9 +2032,15 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                         chunk.locations.add(server_id)
                         self.master.replication.note_replica_present(handle, server_id)
 
-            # A server that stops reporting a chunk no longer has it.
+            # A server that stops reporting a chunk no longer has it -- unless
+            # the chunk was allocated or written moments ago. It only reaches
+            # a disk with its first write, so a heartbeat landing between
+            # AllocateChunk and that write honestly does not list it, and
+            # dropping the location then left the write with no replicas.
+            settled_before = time.time() - HEARTBEAT_INTERVAL * HEARTBEAT_MISS_LIMIT
             for handle, chunk in self.master.chunks.items():
-                if server_id in chunk.locations and handle not in chunks:
+                if (server_id in chunk.locations and handle not in chunks
+                        and chunk.last_modified < settled_before):
                     chunk.locations.discard(server_id)
 
             if not self.master.is_leader():
