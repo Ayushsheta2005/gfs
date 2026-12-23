@@ -232,6 +232,47 @@ def test_repair_completion_frees_the_slot():
     assert m.stats['repairs_completed'] == 1
 
 
+def test_shards_not_reported_yet_during_a_conversion_are_not_repaired():
+    """Shards arrive one heartbeat at a time. Half-way through, the rest look
+    missing, but they are on their way."""
+    m = mgr(warm_after=0.0)
+    srv = servers(10)
+    chunks = {'c1': FakeChunk('c1', {'s0', 's1', 's2'})}
+    assert m.plan_encodes(chunks, srv, set(srv)) == 1
+    for i in range(7):
+        m.note_shard_present('c1', i, f's{i}', 6, 3, 1000)
+    assert m.plan_repairs(srv, set(srv)) == 0
+
+
+def test_a_shard_can_be_lost_again_after_its_repair():
+    """The repair ends when its shard is reported. It used to stay in flight
+    for five minutes, and block the next repair of the same shard."""
+    m = mgr()
+    srv = servers(11)
+    for i in range(9):
+        m.note_shard_present('c1', i, f's{i}', 6, 3, 1000)
+    live = set(srv) - {'s3'}
+    m.plan_repairs(srv, live)
+    [target] = [s for s in srv if m.repair_tasks_for(s, srv)]
+    m.note_shard_present('c1', 3, target, 6, 3, 1000)
+    assert not m.repair_tasks_for(target, srv)
+
+    assert m.plan_repairs(srv, live - {target}) == 1
+
+
+def test_a_repair_moves_on_when_its_server_dies():
+    m = mgr()
+    srv = servers(11)
+    for i in range(9):
+        m.note_shard_present('c1', i, f's{i}', 6, 3, 1000)
+    live = set(srv) - {'s3'}
+    m.plan_repairs(srv, live)
+    [target] = [s for s in srv if m.repair_tasks_for(s, srv)]
+
+    assert m.plan_repairs(srv, live - {target}) == 1
+    assert not m.repair_tasks_for(target, srv)
+
+
 # ------------------------------------------------------------- the headline
 def test_overhead_falls_from_three_to_one_point_five():
     """The number the whole feature exists to move."""

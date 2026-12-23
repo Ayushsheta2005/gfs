@@ -220,6 +220,9 @@ class ECManager:
             if original_length and not st.original_length:
                 st.original_length = original_length
             st.shards[index] = server_id
+            repair = self._repairing.get((handle, index))
+            if repair and repair[0] == server_id:
+                self.note_repair_done(handle, index, server_id)
 
             if handle in self._encoding and len(st.shards) >= st.n:
                 del self._encoding[handle]
@@ -261,8 +264,13 @@ class ECManager:
     def plan_repairs(self, servers: dict, live_servers: Set[str]) -> int:
         with self._lock:
             self._expire()
+            for key, (target, _) in list(self._repairing.items()):
+                if target not in live_servers:
+                    del self._repairing[key]      # it died; pick another
             scheduled = 0
             for handle, missing in self.degraded(live_servers):
+                if handle in self._encoding:
+                    continue       # not lost, just not reported yet
                 st = self.ec_chunks[handle]
                 if st.live_count(live_servers) < st.k:
                     if self.logger:
