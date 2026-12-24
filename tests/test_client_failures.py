@@ -174,11 +174,12 @@ def test_every_metadata_call_looks_for_the_new_leader(monkeypatch, failure):
 # ------------------------------------------------- while a replica is dead
 class DeadReplica(FakeServers):
     """The push fails until the master notices, `noticed_after` seconds in.
-    Then one mutation fails as well."""
+    Then one mutation fails as well. A server that hangs makes each failing
+    push take its full timeout."""
 
-    def __init__(self, clock, noticed_after):
+    def __init__(self, clock, noticed_after, hangs):
         super().__init__([Reply()])
-        self.clock, self.noticed_after = clock, noticed_after
+        self.clock, self.noticed_after, self.hangs = clock, noticed_after, hangs
         self.lease_requests, self.mutations = [], 0
 
     def RequestLease(self, request, **kw):
@@ -188,7 +189,12 @@ class DeadReplica(FakeServers):
         return reply
 
     def PushData(self, request, **kw):
-        return Reply(pipeline_complete=self.clock[0] >= self.noticed_after)
+        if self.clock[0] >= self.noticed_after:
+            return Reply(pipeline_complete=True)
+        if self.hangs:
+            self.clock[0] += kw['timeout']
+            raise TimedOut()
+        return Reply(pipeline_complete=False)
 
     def _mutate(self):
         self.mutations += 1
@@ -201,15 +207,16 @@ class DeadReplica(FakeServers):
         return self._mutate()
 
 
+@pytest.mark.parametrize('hangs', [False, True])
 @pytest.mark.parametrize('operation', ['write', 'append'])
-def test_a_write_outlasts_the_time_until_a_dead_server_is_noticed(monkeypatch, operation):
+def test_a_write_outlasts_the_time_until_a_dead_server_is_noticed(monkeypatch, operation, hangs):
     """Three attempts were over within a second, and the write failed."""
     clock = [0.0]
     monkeypatch.setattr(C.time, 'time', lambda: clock[0])
     monkeypatch.setattr(C.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
     client = make_client(monkeypatch)
     client.current_leader = 'leader'
-    servers = DeadReplica(clock, gfs_config.LEASE_SILENCE_SECONDS)
+    servers = DeadReplica(clock, gfs_config.LEASE_SILENCE_SECONDS, hangs)
     monkeypatch.setattr(client, 'get_master_stub', lambda a: servers)
     monkeypatch.setattr(client, 'get_chunk_server_stub', lambda a, p: servers)
     if operation == 'write':

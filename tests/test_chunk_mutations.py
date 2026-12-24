@@ -224,6 +224,21 @@ def test_a_replica_that_moved_on_is_not_copied_as_an_older_version(servers):
     assert not c.core._clone_chunk(CHUNK, [('127.0.0.1', b.port, 'b')], 5)
 
 
+def test_a_late_copy_does_not_replace_a_newer_replica(servers, monkeypatch):
+    """The copy was read, then this server joined a lease and took a write."""
+    a, b, c = servers
+    assert a.append(b'one|', [b], version=5).success
+    real = c.core._fetch_chunk_from
+
+    def slow(*args):
+        data = real(*args)
+        assert a.append(b'one|two|', [c], version=6).success
+        return data
+    monkeypatch.setattr(c.core, '_fetch_chunk_from', slow)
+    assert not c.core._clone_chunk(CHUNK, [('127.0.0.1', b.port, 'b')], 5)
+    assert c.data().endswith(b'one|two|') and c.core.chunks[CHUNK].version == 6
+
+
 def test_a_copy_gets_its_version_after_its_data(servers, monkeypatch):
     """A crash in between must leave something that looks old, not complete."""
     a, b, c = servers

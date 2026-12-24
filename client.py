@@ -20,6 +20,7 @@ from gfs_config import (
     CLIENT_CACHE_MODE,
     CLIENT_CACHE_SIZE,
     CLIENT_CACHE_TTL,
+    PUSH_TIMEOUT_SECONDS,
     WRITE_RETRY_SECONDS,
 )
 
@@ -1671,7 +1672,7 @@ class MultiMasterGFSClient:
                         next_server=next_server,
                         remaining_chain=remaining_chain  # Send full chain for visibility
                     ),
-                    timeout=15.0  # Increased timeout since we're waiting for entire chain
+                    timeout=PUSH_TIMEOUT_SECONDS
                 )
                 
                 if not push_response.success:
@@ -1815,7 +1816,7 @@ class MultiMasterGFSClient:
                         next_server=next_server,
                         remaining_chain=remaining_chain
                     ),
-                    timeout=15.0
+                    timeout=PUSH_TIMEOUT_SECONDS
                 )
                 
                 if not push_response.success:

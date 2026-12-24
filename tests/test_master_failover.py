@@ -194,6 +194,9 @@ def test_a_leader_that_cannot_log_steps_down_until_it_is_restarted(cluster, monk
     assert not cluster.create('A', '/lost')     # there is space again
     a.start_election()
     assert a.state == M.MasterState.FOLLOWER
+    a.state = M.MasterState.LEADER          # it was winning a vote meanwhile
+    assert not a.is_leader()
+    a.state = M.MasterState.FOLLOWER
     cluster.elect('B')
     assert cluster.create('B', '/b')
 

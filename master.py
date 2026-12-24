@@ -643,6 +643,8 @@ class MultiMasterGFS:
             time.sleep(MASTER_HEARTBEAT_INTERVAL / 1000.0)
             
             with self.state_lock:
+                if self.log_failed and self.state == MasterState.LEADER:
+                    self.state = MasterState.FOLLOWER    # let another one win
                 if self.state == MasterState.LEADER:
                     self.send_heartbeats_to_peers()
 
@@ -657,7 +659,7 @@ class MultiMasterGFS:
         and SyncMetadata takes the two in the other order (state, then
         metadata). Reading attributes needs no lock.
         """
-        return (self.state == MasterState.LEADER
+        return (self.state == MasterState.LEADER and not self.log_failed
                 and self.catching_up_in_term != self.current_term)
 
     def get_leader_info(self) -> Optional[Dict]:
@@ -2225,7 +2227,15 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
             # dropping the location then left the write with no replicas.
             settled_before = time.time() - HEARTBEAT_INTERVAL * HEARTBEAT_MISS_LIMIT
             for handle, chunk in self.master.chunks.items():
-                if (server_id in chunk.locations and handle not in chunks
+                if handle in chunks:
+                    continue
+                if (server_id in chunk.members and chunk.size == 0
+                        and not self.master.replica_versions.get(handle)):
+                    # Allocated, never written, and maybe allocated by an
+                    # earlier leader. This server can still take the first
+                    # write. Without it the chunk would stay unwritable.
+                    chunk.locations.add(server_id)
+                elif (server_id in chunk.locations
                         and chunk.last_modified < settled_before):
                     chunk.locations.discard(server_id)
                     self.master.replica_versions.get(handle, {}).pop(server_id, None)

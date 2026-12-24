@@ -58,7 +58,8 @@ version than the master's is stale: it is never used and is garbage collected.
    When a server dies, or the client reports that a mutation failed, the next
    request gets a new version and the replicas that are left.
 6. **The master trusts a replica only if it is a member of the newest lease,
-   or has that lease's version.** The second case is a copy made since. Chunk
+   or has that lease's version.** The second case is a copy made since. (If the
+   members are unknown, from an older log, the highest version decides.) Chunk
    servers keep the version on disk and report it in every heartbeat. If one
    reports a version newer than any the master knows, there was a lease it
    never heard of, and only the highest version counts. Stale replicas are
@@ -101,7 +102,7 @@ fails if that takes as long as the RPC timeout.
 
 - **A write waits when a replica dies**, until the master leaves that server
   out of the next lease (two missed heartbeats, 10 s). The client keeps trying
-  for 15 s. It has always needed every replica, because the data is pushed to
+  for 30 s. A server that hangs costs one push timeout (15 s) first. It has always needed every replica, because the data is pushed to
   all of them first, but it used to give up within a second.
 - **A failed append may have been applied on some replicas.** The client
   retries, so a record can appear twice, and replicas can differ in regions
@@ -130,7 +131,11 @@ fails if that takes as long as the RPC timeout.
   as a member for the new leader, until a server reports the newer version. If
   it gets into a lease before that, what was confirmed without it is lost.
 - If every trusted replica is lost for good, the chunk stays unavailable, even
-  if older replicas exist. There is no command to accept an older one.
+  if older replicas exist. There is no command to accept an older one. One
+  lost server is enough if it alone had the version of a lease that the new
+  leader never heard of; the next election ends that.
+- A chunk that was never written needs two of the servers it was allocated on.
+  If two of them are lost before the first write, it stays unwritable.
 - A server that loses a chunk's file while a lease is valid creates an empty
   one for the next mutation, with zeros up to its offset, and confirms it.
 - Replicas that were already stale before versions were stored on disk are not

@@ -721,11 +721,18 @@ class GFSChunkServer:
                         f.write(data)
                         f.flush()
                         os.fsync(f.fileno())
-                    os.rename(tmp, final)
-                    # After the data: with an old version it is only copied again.
-                    self.save_version(handle, expected_version)
-
                     with self.chunk_lock:
+                        lock = self.mutation_locks.setdefault(handle, threading.Lock())
+                    with lock, self.chunk_lock:
+                        mine = self.chunks.get(handle)
+                        if mine and mine.version >= expected_version:
+                            # A late order. This replica is in a lease by now
+                            # and may have newer writes than the copy.
+                            os.remove(tmp)
+                            return False
+                        os.rename(tmp, final)
+                        # After the data: with an old version it is only copied again.
+                        self.save_version(handle, expected_version)
                         self.chunks[handle] = ChunkInfo(
                             handle=handle,
                             size=len(data),

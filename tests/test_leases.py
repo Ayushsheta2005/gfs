@@ -37,10 +37,10 @@ def make_master(directory, name, term=1, peers=('127.0.0.1:1', '127.0.0.1:2')):
 
 def add_chunk(m):
     m.files['/f'] = M.FileMetadata('/f', ['c1'], 0, 1.0, 1.0)
-    m.chunks['c1'] = M.ChunkMetadata('c1', 1, set(SERVERS))
+    m.chunks['c1'] = M.ChunkMetadata('c1', 1, set(SERVERS), members=set(SERVERS))
     m.commit(M.OP_CREATE_FILE, filename='/f')
     m.commit(M.OP_ALLOCATE_CHUNK, filename='/f', chunk_index=0,
-             chunk_handle='c1', chunk_version=1)
+             chunk_handle='c1', chunk_version=1, members=sorted(SERVERS))
 
 
 def request_lease(m):
@@ -340,3 +340,37 @@ def test_the_members_of_a_new_chunk_are_logged(tmp_path):
     m.oplog.close()
     again = make_master(tmp_path, 'm1', peers=())
     assert again.chunks[handle].members == set(SERVERS)
+
+
+@pytest.mark.parametrize('how', ['sync', 'log', 'checkpoint'])
+def test_a_chunk_that_was_never_written_survives_a_new_leader(tmp_path, how):
+    """No server has a file yet, so none reports it. It had no locations, and
+    every write to the file was refused from then on."""
+    old = make_master(tmp_path, 'm1')
+    add_chunk(old)
+    new = take_over(old, tmp_path, how)
+    for s in SERVERS:
+        report(new, s, 1, handle='another')
+    assert {l.server_id for l in request_lease(new).locations} == set(SERVERS)
+
+
+def test_a_never_written_chunk_is_not_forgotten_by_its_leader(tmp_path):
+    """The client died after the allocation. Another one writes later."""
+    m = make_master(tmp_path, 'm1')
+    add_chunk(m)
+    m.chunks['c1'].last_modified = 0
+    for s in SERVERS:
+        report(m, s, 1, handle='another')
+    assert request_lease(m).success
+
+
+def test_a_server_without_the_file_is_not_listed_once_another_has_it(tmp_path):
+    """A lease that this leader never heard of may have left it out."""
+    m = make_master(tmp_path, 'm1')
+    add_chunk(m)
+    m.chunks['c1'].locations = set()
+    report(m, 'cs0', 1, handle='another')
+    report(m, 'cs1', 9)
+    assert m.chunks['c1'].locations == {'cs1'}
+    report(m, 'cs0', 1, handle='another')
+    assert m.chunks['c1'].locations == {'cs1'}

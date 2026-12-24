@@ -171,9 +171,11 @@ HEARTBEAT_INTERVAL = _env_float('GFS_HEARTBEAT_INTERVAL', 5.0)
 HEARTBEAT_MISS_LIMIT = _env_float('GFS_HEARTBEAT_MISS_LIMIT', 3.0)
 
 # A new lease leaves out a server that has been silent for this long. A client
-# keeps retrying a write for longer, so that it gets such a lease.
+# keeps retrying a write until it can get such a lease. If the server hangs
+# instead of being gone, the first attempt alone takes a whole push timeout.
 LEASE_SILENCE_SECONDS = HEARTBEAT_INTERVAL * 2
-WRITE_RETRY_SECONDS = LEASE_SILENCE_SECONDS + 5
+PUSH_TIMEOUT_SECONDS = 15.0
+WRITE_RETRY_SECONDS = LEASE_SILENCE_SECONDS + PUSH_TIMEOUT_SECONDS + 5
 LEASE_TIMEOUT = _env_float('GFS_LEASE_TIMEOUT', 60.0)
 # Chunk versions granted in term t start at t * this, so a new leader's leases
 # outrank its predecessor's. One chunk gets at most one new lease per
