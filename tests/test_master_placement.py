@@ -135,10 +135,13 @@ def test_two_clients_allocating_the_same_chunk_get_the_same_one(servicer):
     assert servicer.master.files['/f'].chunks == [first]
 
 
-def test_a_retirement_is_remembered_after_a_restart(converted, tmp_path):
+@pytest.mark.parametrize('checkpoint', [False, True])
+def test_a_retirement_is_remembered_after_a_restart(converted, tmp_path, checkpoint):
     """A server that was away during the conversion comes back to a new
     leader. Its old replica was listed, and preferred to the shards."""
     old, handle = converted
+    if checkpoint:
+        old.master.write_checkpoint()
     old.master.oplog.close()
     m = M.MultiMasterGFS(master_id='m0', port=0,
                          metadata_file=str(tmp_path / 'metadata.json'))

@@ -97,20 +97,20 @@ def test_a_leader_without_a_majority_confirms_nothing(cluster):
     assert not cluster.create('A', '/b')
 
 
-def test_an_operation_that_outlives_the_leadership_is_not_confirmed(cluster):
+def test_an_operation_that_outlives_the_leadership_is_not_confirmed(cluster, monkeypatch):
     a = cluster['A']
     cluster.elect('A')
-    answer = []
-    with a.metadata_lock:
-        t = threading.Thread(target=lambda: answer.append(cluster.create('A', '/late')))
-        t.start()
-        time.sleep(0.2)                     # past the first check, at the lock
+    term, real = a.current_term + 1, a.validate_path
+
+    def replaced_meanwhile(path):
         M.MasterElectionServiceServicer(a).SendHeartbeat(pb.MasterHeartbeatRequest(
-            master_id='C', term=a.current_term + 1, is_primary=True), None)
-    t.join()
-    assert answer == [False]
-    # Nor may it look like part of the new leader's history.
-    assert a.metadata_version < a.current_term * M.LEASE_VERSIONS_PER_TERM
+            master_id='C', term=term, is_primary=True), None)
+        return real(path)
+    monkeypatch.setattr(a, 'validate_path', replaced_meanwhile)
+    assert not cluster.create('A', '/late')
+    # It was carried out, but must not look like the new leader's history.
+    assert '/late' in a.files
+    assert a.metadata_version < term * M.LEASE_VERSIONS_PER_TERM
 
 
 def test_no_vote_against_a_leader_that_was_just_heard(cluster):

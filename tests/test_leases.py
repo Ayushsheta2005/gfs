@@ -299,3 +299,44 @@ def test_a_leader_that_may_be_replaced_orders_no_deletions(tmp_path):
     assert report(m, 'cs0', 1, handle='unknown') == []
     m.last_majority_ack = time.time()
     assert report(m, 'cs0', 1, handle='unknown') == ['unknown']
+
+
+def test_a_lease_ends_when_a_secondary_dies(tmp_path):
+    """The primary is fine, but not every member can confirm any more."""
+    m = make_master(tmp_path, 'm1')
+    add_chunk(m)
+    first = request_lease(m)
+    secondary = next(s for s in SERVERS if s != first.primary_server)
+    silence(m, secondary)
+    second = request_lease(m)
+    assert second.chunk_version > first.chunk_version
+    assert second.primary_server == first.primary_server
+    assert secondary not in {l.server_id for l in second.locations}
+
+
+def test_a_copy_outranks_a_lease_this_leader_never_heard_of(tmp_path):
+    """Otherwise it is not fenced against that lease's writer."""
+    m = make_master(tmp_path, 'm1')
+    add_chunk(m)
+    silence(m, 'cs2')
+    ahead = 5 * M.LEASE_VERSIONS_PER_TERM
+    for s in ('cs0', 'cs1'):
+        report(m, s, ahead)
+    heartbeat = pb.HeartbeatRequest(server_id='cs3', server_address='127.0.0.1:1',
+                                    available_space=1 << 30)
+    service = M.MasterServiceServicer(m)
+    service.Heartbeat(heartbeat, None)
+    m.replication.plan(m.chunks, m.chunk_servers, m.live_chunk_servers())
+    [task] = service.Heartbeat(heartbeat, None).replication_tasks
+    assert task.chunk_version == ahead
+
+
+def test_the_members_of_a_new_chunk_are_logged(tmp_path):
+    m = make_master(tmp_path, 'm1', peers=())
+    service = M.MasterServiceServicer(m)
+    assert service.CreateFile(pb.CreateFileRequest(filename='/g'), None).success
+    handle = service.AllocateChunk(pb.AllocateChunkRequest(
+        filename='/g', chunk_index=0), None).chunk_handle.handle
+    m.oplog.close()
+    again = make_master(tmp_path, 'm1', peers=())
+    assert again.chunks[handle].members == set(SERVERS)
