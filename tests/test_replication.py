@@ -205,22 +205,22 @@ def test_chunks_the_master_forgot_are_queued_for_deletion():
     chunks = {'alive': FakeChunk('alive', {'s1'})}
     queued = m.plan_deletions({'s1': {'alive', 'orphan1', 'orphan2'}}, chunks)
     assert queued == 2
-    assert set(m.deletions_for('s1')) == {'orphan1', 'orphan2'}
+    assert set(m.deletions_for('s1', {})) == {'orphan1', 'orphan2'}
 
 
 def test_live_chunks_are_never_queued_for_deletion():
     m = ReplicationManager()
     chunks = {'c1': FakeChunk('c1', {'s1'}), 'c2': FakeChunk('c2', {'s1'})}
     assert m.plan_deletions({'s1': {'c1', 'c2'}}, chunks) == 0
-    assert m.deletions_for('s1') == []
+    assert m.deletions_for('s1', {}) == []
 
 
 def test_deletions_are_dequeued_once_handed_out():
     m = ReplicationManager()
     m.plan_deletions({'s1': {'o1', 'o2'}}, {})
-    first = m.deletions_for('s1')
+    first = m.deletions_for('s1', {})
     assert len(first) == 2
-    assert m.deletions_for('s1') == []
+    assert m.deletions_for('s1', {}) == []
 
 
 def test_deletion_batches_are_capped():
@@ -228,7 +228,7 @@ def test_deletion_batches_are_capped():
     orphans; sending them all in one heartbeat reply is a huge message."""
     m = ReplicationManager()
     m.plan_deletions({'s1': {f'o{i}' for i in range(200)}}, {})
-    assert len(m.deletions_for('s1', limit=64)) == 64
+    assert len(m.deletions_for('s1', {}, limit=64)) == 64
 
 
 def test_a_server_that_was_down_during_the_delete_still_gets_told():
@@ -236,7 +236,22 @@ def test_a_server_that_was_down_during_the_delete_still_gets_told():
     instruction is derived from what it reports when it comes back."""
     m = ReplicationManager()
     m.plan_deletions({'s_online': {'orphan'}}, {})
-    m.deletions_for('s_online')
+    m.deletions_for('s_online', {})
 
     m.plan_deletions({'s_returning': {'orphan'}}, {})
-    assert m.deletions_for('s_returning') == ['orphan']
+    assert m.deletions_for('s_returning', {}) == ['orphan']
+
+
+def test_an_order_to_delete_is_dropped_if_the_server_has_a_good_copy_by_now():
+    """Orders go out 64 at a time, so one can wait while the server is given a
+    fresh copy. It then removed that copy."""
+    m = ReplicationManager(replication_factor=3)
+    for handle in ('good again', 'being copied', 'stale'):
+        m.delete_stale(handle, 's3')
+    srv = servers(('s1', 100), ('s2', 100), ('s3', 500))
+    m.plan({'being copied': FakeChunk('being copied', {'s1', 's2'})}, srv, set(srv))
+    chunks = {'good again': FakeChunk('good again', {'s1', 's3'}),
+              'being copied': FakeChunk('being copied', {'s1', 's2'}),
+              'stale': FakeChunk('stale', {'s1', 's2'})}
+    assert m.deletions_for('s3', chunks) == ['stale']
+    assert m.deletions_for('s3', chunks) == []

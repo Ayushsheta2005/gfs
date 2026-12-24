@@ -20,6 +20,7 @@ from gfs_config import (
     CLIENT_CACHE_MODE,
     CLIENT_CACHE_SIZE,
     CLIENT_CACHE_TTL,
+    WRITE_RETRY_SECONDS,
 )
 
 # Path constants for client-side normalization
@@ -1257,9 +1258,9 @@ class MultiMasterGFSClient:
                     file_info = self.get_file_info(filename)
                     continue
                 else:
+                    # It has been retried for long enough already.
                     self.logger.error(f"Record append failed with offset {result_offset}")
-                    time.sleep(0.1 * (2 ** attempt))
-                    continue
+                    return False
                     
             except Exception as e:
                 self.logger.error(f"Append attempt {attempt + 1} failed: {e}")
@@ -1566,6 +1567,17 @@ class MultiMasterGFSClient:
             self.logger.error(f"Data written to {chunk_handle}, but its size update failed: {e}")
             return False
 
+    def _write_attempts(self):
+        """Count the attempts of a write, waiting between them. A dead replica
+        fails every attempt until the master leaves it out."""
+        deadline, delay, attempt = time.time() + WRITE_RETRY_SECONDS, 0.1, 1
+        yield attempt
+        while time.time() + delay < deadline:
+            time.sleep(delay)
+            delay = min(delay * 2, 1.0)
+            attempt += 1
+            yield attempt
+
     def _write_chunk_with_lease(self, chunk_handle: str, offset: int, data: bytes, locations: List[dict]) -> bool:
         """Write data to chunk following proper GFS protocol with pipelined data push.
         
@@ -1585,9 +1597,8 @@ class MultiMasterGFSClient:
         - Step 4: Wait for pipeline completion, then send WriteChunk to primary
         - Steps 5-7: Handled by chunk servers (primary coordinates with secondaries)
         """
-        max_retries = 3
         failed_version, failed_servers = 0, []
-        for attempt in range(max_retries):
+        for attempt in self._write_attempts():
             try:
                 # === GFS STEP 1: Request lease from master ===
                 lease_response = self._request_lease(
@@ -1596,14 +1607,12 @@ class MultiMasterGFSClient:
                 
                 if not lease_response.success:
                     self.logger.warning(f"Failed to get lease: {lease_response.message}")
-                    time.sleep(0.1 * (2 ** attempt))
                     continue
                 
                 # === GFS STEP 2: Receive primary identity and replica locations ===
                 primary_server = lease_response.primary_server
                 all_locations = lease_response.locations
                 chunk_version = lease_response.chunk_version  # ✅ Get version for validation
-                failed_version = chunk_version       # if this attempt fails
                 self.logger.info(f"📝 LEASE GRANTED: Primary={primary_server}, Replicas={len(all_locations)}, Version={chunk_version}")
                 
                 # === GFS STEP 3: Push data to all replicas (via pipeline) ===
@@ -1703,6 +1712,7 @@ class MultiMasterGFSClient:
                     self.logger.error(f"Failed to connect to primary server: {primary_server}")
                     continue
                     
+                failed_version = chunk_version       # if this fails
                 write_response = primary_stub.WriteChunk(
                     gfs_pb2.WriteChunkRequest(
                         chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
@@ -1720,11 +1730,9 @@ class MultiMasterGFSClient:
                 else:
                     self.logger.error(f"❌ WRITE FAILED: Primary {primary_server} rejected write: {write_response.message}")
                     failed_servers = write_response.failed_servers
-                    time.sleep(0.1 * (2 ** attempt))
             except Exception as e:
-                self.logger.error(f"❌ Write attempt {attempt + 1} failed with exception: {e}")
-                time.sleep(0.1 * (2 ** attempt))
-        self.logger.error(f"❌ WRITE COMPLETELY FAILED after {max_retries} attempts")
+                self.logger.error(f"❌ Write attempt {attempt} failed with exception: {e}")
+        self.logger.error(f"❌ WRITE COMPLETELY FAILED after {attempt} attempts")
         return False
 
     def _record_append_with_lease(self, chunk_handle: str, data: bytes, locations: List[dict], 
@@ -1747,9 +1755,8 @@ class MultiMasterGFSClient:
             -1: Failure, should retry
             -2: Chunk full, should retry with next chunk
         """
-        max_retries = 3
         failed_version, failed_servers = 0, []
-        for attempt in range(max_retries):
+        for attempt in self._write_attempts():
             try:
                 # === STEP 1: Request lease from master ===
                 lease_response = self._request_lease(
@@ -1758,14 +1765,12 @@ class MultiMasterGFSClient:
                 
                 if not lease_response.success:
                     self.logger.warning(f"Failed to get lease: {lease_response.message}")
-                    time.sleep(0.1 * (2 ** attempt))
                     continue
                 
                 # === STEP 2: Receive primary and locations ===
                 primary_server = lease_response.primary_server
                 all_locations = lease_response.locations
                 chunk_version = lease_response.chunk_version
-                failed_version = chunk_version       # if this attempt fails
                 self.logger.info(f"📝 APPEND LEASE GRANTED: Primary={primary_server}, Version={chunk_version}")
                 
                 # === STEP 3: Push data to all replicas (same as write) ===
@@ -1850,6 +1855,7 @@ class MultiMasterGFSClient:
                 # Build secondary_locations as strings (server addresses)
                 secondary_addrs = [f"{loc.address}:{loc.port}" for loc in secondary_locations]
                 
+                failed_version = chunk_version       # if this fails
                 append_response = primary_stub.AppendChunk(
                     gfs_pb2.AppendChunkRequest(
                         chunk_handle=gfs_pb2.ChunkHandle(handle=chunk_handle),
@@ -1879,11 +1885,9 @@ class MultiMasterGFSClient:
                     else:
                         self.logger.error(f"❌ APPEND FAILED: {append_response.message}")
                         failed_servers = append_response.failed_servers
-                        time.sleep(0.1 * (2 ** attempt))
                         
             except Exception as e:
-                self.logger.error(f"❌ Append attempt {attempt + 1} failed: {e}")
-                time.sleep(0.1 * (2 ** attempt))
+                self.logger.error(f"❌ Append attempt {attempt} failed: {e}")
         
         return -1  # All retries failed
 

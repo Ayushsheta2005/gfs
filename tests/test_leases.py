@@ -97,10 +97,30 @@ def test_a_grant_that_fails_leaves_the_version_alone(tmp_path):
 
 
 # ---------------------------------------------------- which replicas may serve
-def report(m, server, version):
-    M.MasterServiceServicer(m).Heartbeat(pb.HeartbeatRequest(
+def report(m, server, version, handle='c1'):
+    """A heartbeat. Returns the chunks the server is told to delete."""
+    reply = M.MasterServiceServicer(m).Heartbeat(pb.HeartbeatRequest(
         server_id=server, server_address='127.0.0.1:1', available_space=1 << 30,
-        chunks=[pb.ChunkHandle(handle='c1', version=version)]), None)
+        chunks=[pb.ChunkHandle(handle=handle, version=version)]), None)
+    return [c.handle for c in reply.chunks_to_delete]
+
+
+def silence(m, *servers):
+    for s in servers:
+        m.chunk_servers[s].last_heartbeat = 0
+
+
+def take_over(old, tmp_path, how):
+    """The next leader, which knows what `old` logged, but no locations."""
+    if how == 'sync':
+        m = make_master(tmp_path, 'm2', term=2)
+        blob = old._serialize_metadata()
+        m.apply_metadata_blob(blob, json.loads(blob)['version'])
+        return m
+    if how == 'checkpoint':
+        old.write_checkpoint()
+    old.oplog.close()
+    return make_master(tmp_path, 'm1', term=2)
 
 
 def test_a_lease_needs_two_replicas(tmp_path):
@@ -134,6 +154,7 @@ def test_a_new_leader_finds_the_stale_replica(tmp_path, order):
     m = make_master(tmp_path, 'm1')
     add_chunk(m)
     m.chunks['c1'].locations = set()
+    m.chunks['c1'].members = {'cs1', 'cs2'}
     for i in order:
         report(m, SERVERS[i], (9, 9, 4)[i])
     assert m.chunks['c1'].locations == {'cs0', 'cs1'}
@@ -143,17 +164,12 @@ def test_a_new_leader_finds_the_stale_replica(tmp_path, order):
 def test_a_stale_replica_is_kept_until_there_are_enough_others(tmp_path):
     m = make_master(tmp_path, 'm1')
     add_chunk(m)
-    m.leased['c1'] = {'cs0', 'cs1'}
-    m.chunks['c1'].version, m.chunks['c1'].locations = 5, {'cs0', 'cs1'}
-    report(m, 'cs2', 4)
-    assert not m.replication.deletions_for('cs2')
+    c = m.chunks['c1']
+    c.version, c.locations, c.members = 5, {'cs0', 'cs1'}, {'cs0', 'cs1'}
+    assert report(m, 'cs2', 4) == []
     m.chunk_servers['cs3'] = M.ChunkServerInfo('cs3', '127.0.0.1', 1, time.time(), 1, set())
     report(m, 'cs3', 5)
-    # Queued now and handed out with the same reply.
-    r = M.MasterServiceServicer(m).Heartbeat(pb.HeartbeatRequest(
-        server_id='cs2', server_address='127.0.0.1:1', available_space=1,
-        chunks=[pb.ChunkHandle(handle='c1', version=4)]), None)
-    assert [c.handle for c in r.chunks_to_delete] == ['c1']
+    assert report(m, 'cs2', 4) == ['c1']
 
 
 def test_a_failed_attempt_gets_a_newer_lease_without_the_failed_replica(tmp_path):
@@ -173,3 +189,113 @@ def test_a_failed_attempt_gets_a_newer_lease_without_the_failed_replica(tmp_path
     assert {l.server_id for l in second.locations} == {'cs0', 'cs2'}
     # Another client that failed under the same old lease uses the new one.
     assert retry().chunk_version == second.chunk_version
+
+
+@pytest.mark.parametrize('how', ['sync', 'log', 'checkpoint'])
+def test_stale_replicas_that_report_first_are_not_believed(tmp_path, how):
+    """After a failover, two servers that had been away came back before the
+    ones that held the latest writes. The new leader served their old data,
+    gave them a lease, and had the up-to-date copies deleted."""
+    old = make_master(tmp_path, 'm1')
+    add_chunk(old)
+    v1 = request_lease(old).chunk_version
+    silence(old, 'cs1', 'cs2')
+    for s in ('cs3', 'cs4'):                # two copies are made instead
+        report(old, s, v1)
+    v2 = request_lease(old).chunk_version   # and confirm the next writes
+    assert old.chunks['c1'].members == {'cs0', 'cs3', 'cs4'}
+
+    new = take_over(old, tmp_path, how)
+    for s in ('cs1', 'cs2'):
+        assert report(new, s, v1) == []
+    assert not new.chunks['c1'].locations
+    assert not request_lease(new).success
+    for s in ('cs0', 'cs3', 'cs4'):
+        assert report(new, s, v2) == []
+    assert {l.server_id for l in request_lease(new).locations} == {'cs0', 'cs3', 'cs4'}
+    assert report(new, 'cs1', v1) == ['c1']
+
+
+def test_one_server_ahead_does_not_hide_the_others(tmp_path):
+    """Only cs0 saw the last mutation, so it was not confirmed. The others
+    are complete, and cs0 may never come back."""
+    old = make_master(tmp_path, 'm1')
+    add_chunk(old)
+    v1 = request_lease(old).chunk_version
+    old.chunks['c1'].lease_expiry = 0
+    v2 = request_lease(old).chunk_version
+    new = take_over(old, tmp_path, 'sync')
+    for server, version in (('cs0', v2), ('cs1', v1), ('cs2', v1)):
+        report(new, server, version)
+    assert new.chunks['c1'].locations == set(SERVERS)
+
+
+def test_a_copy_made_under_a_new_leader_is_accepted(tmp_path):
+    """Its version has to be the lease's, even if no replica has it yet."""
+    old = make_master(tmp_path, 'm1')
+    add_chunk(old)
+    v1 = request_lease(old).chunk_version
+    old.chunks['c1'].lease_expiry = 0
+    request_lease(old)
+    new = take_over(old, tmp_path, 'sync')
+    report(new, 'cs0', v1)
+    report(new, 'cs1', v1)
+    silence(new, 'cs2')
+    M.MasterServiceServicer(new).Heartbeat(pb.HeartbeatRequest(
+        server_id='cs3', server_address='127.0.0.1:1', available_space=1 << 30), None)
+    new.replication.plan(new.chunks, new.chunk_servers, new.live_chunk_servers())
+    reply = M.MasterServiceServicer(new).Heartbeat(pb.HeartbeatRequest(
+        server_id='cs3', server_address='127.0.0.1:1', available_space=1 << 30), None)
+    [task] = reply.replication_tasks
+    report(new, 'cs3', task.chunk_version)
+    assert new.chunks['c1'].locations == {'cs0', 'cs1', 'cs3'}
+
+
+def test_metadata_from_before_members_were_logged_still_works(tmp_path):
+    m = make_master(tmp_path, 'm1')
+    add_chunk(m)
+    m.chunks['c1'].locations, m.chunks['c1'].members = set(), set()
+    for s in SERVERS:
+        report(m, s, 0)
+    assert request_lease(m).success
+
+
+def test_a_lease_outranks_what_the_servers_report(tmp_path):
+    """If every master restarted, the term can start again below the versions
+    that the chunk servers have on disk."""
+    m = make_master(tmp_path, 'm1')
+    add_chunk(m)
+    ahead = 7 * M.LEASE_VERSIONS_PER_TERM
+    for s in SERVERS:
+        report(m, s, ahead)
+    assert request_lease(m).chunk_version > ahead
+
+
+def test_a_failed_attempt_gets_a_newer_lease(tmp_path):
+    """Also when every replica is still there: one of them may have applied
+    the mutation, or be fenced because it was copied."""
+    m = make_master(tmp_path, 'm1')
+    add_chunk(m)
+    first = request_lease(m)
+    second = M.MasterServiceServicer(m).RequestLease(pb.RequestLeaseRequest(
+        chunk_handle=pb.ChunkHandle(handle='c1'),
+        failed_version=first.chunk_version), None)
+    assert second.chunk_version > first.chunk_version
+    assert len(second.locations) == 3
+
+
+def test_the_lease_version_comes_from_the_term_that_was_won(tmp_path):
+    """current_term may already be the successor's."""
+    m = make_master(tmp_path, 'm1', term=3)
+    add_chunk(m)
+    m.current_term = 4
+    assert request_lease(m).chunk_version < 4 * M.LEASE_VERSIONS_PER_TERM
+
+
+def test_a_leader_that_may_be_replaced_orders_no_deletions(tmp_path):
+    """Its successor may have created the chunk it does not know."""
+    m = make_master(tmp_path, 'm1')
+    m.last_majority_ack = 0
+    assert report(m, 'cs0', 1, handle='unknown') == []
+    m.last_majority_ack = time.time()
+    assert report(m, 'cs0', 1, handle='unknown') == ['unknown']

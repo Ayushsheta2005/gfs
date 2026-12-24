@@ -133,3 +133,17 @@ def test_two_clients_allocating_the_same_chunk_get_the_same_one(servicer):
     assert second.chunk_handle.handle == first
     assert {l.server_id for l in second.locations} == set(SERVERS)
     assert servicer.master.files['/f'].chunks == [first]
+
+
+def test_a_retirement_is_remembered_after_a_restart(converted, tmp_path):
+    """A server that was away during the conversion comes back to a new
+    leader. Its old replica was listed, and preferred to the shards."""
+    old, handle = converted
+    old.master.oplog.close()
+    m = M.MultiMasterGFS(master_id='m0', port=0,
+                         metadata_file=str(tmp_path / 'metadata.json'))
+    m.state = M.MasterState.LEADER
+    servicer = M.MasterServiceServicer(m)
+    reply = heartbeat(servicer, 'cs0', [handle])
+    assert m.chunks[handle].locations == set()
+    assert [h.handle for h in reply.chunks_to_delete] == [handle]

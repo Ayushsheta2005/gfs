@@ -297,6 +297,9 @@ class GFSChunkServer:
                         checksum=checksum,
                         version=self.load_version(chunk_handle)
                     )
+                    # It may have been copied before the restart, and the
+                    # fence was in memory. See read_for_clone.
+                    self.chunks[chunk_handle].fenced = self.chunks[chunk_handle].version
                     
             self.logger.info(f"Loaded {len(self.chunks)} existing chunks")
         except Exception as e:

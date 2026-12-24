@@ -12,7 +12,7 @@ import uuid
 import os
 import random
 from typing import Dict, List, Set, Optional, Tuple
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from collections import defaultdict
 from enum import Enum
 
@@ -22,7 +22,7 @@ from oplog import (
     OperationLog, CheckpointStore,
     OP_CREATE_FILE, OP_DELETE_FILE, OP_CREATE_DIR, OP_DELETE_DIR, OP_MOVE,
     OP_ALLOCATE_CHUNK, OP_UPDATE_CHUNK_SIZE, OP_UPDATE_FILE_SIZE,
-    OP_BUMP_CHUNK_VERSION,
+    OP_BUMP_CHUNK_VERSION, OP_RETIRE_REPLICAS,
 )
 from gfs_config import (
     OPLOG_MODE, OPLOG_GROUP_COMMIT_MS, CHECKPOINT_EVERY_OPS, CHECKPOINT_KEEP,
@@ -40,6 +40,7 @@ from gfs_config import (
     REPLICATION_FACTOR,
     HEARTBEAT_INTERVAL,
     HEARTBEAT_MISS_LIMIT,
+    LEASE_SILENCE_SECONDS,
     LEASE_TIMEOUT, LEASE_VERSIONS_PER_TERM, MIN_WRITE_REPLICAS,
     ELECTION_TIMEOUT_MIN,
     ELECTION_TIMEOUT_MAX,
@@ -76,6 +77,14 @@ class ChunkMetadata:
     # without the field is treated as cold, which is the safe direction --
     # the eligibility check also requires full replication.
     last_modified: float = 0.0
+    # The servers of the newest lease, or of the allocation if there was none.
+    # Each has every confirmed mutation, because each had to confirm it.
+    # Logged, unlike locations, so that a new leader can tell a replica that
+    # missed something from one that did not. Empty: written by an older log.
+    members: Set[str] = field(default_factory=set)
+    # Erasure-coded, and the whole replicas given up. One that turns up later
+    # is older than the shards.
+    retired: bool = False
 
 @dataclass
 class FileMetadata:
@@ -156,11 +165,14 @@ class MultiMasterGFS:
         # The term this node leads or last led. Not current_term, which moves
         # on when it is replaced, possibly in the middle of an operation.
         self.led_term = 0
-        # Per chunk, since this node became leader: the replicas in the newest
-        # lease, and the version each server reports (note_replica).
-        self.leased: Dict[str, Set[str]] = {}
+        # Since this node became leader: the chunks it granted a lease on, and
+        # per chunk the version each server reports (note_replica).
+        self.leased: Set[str] = set()
         self.replica_versions: Dict[str, Dict[str, int]] = {}
         self.peer_acks: Dict[str, float] = {}
+        # A log write failed, so memory is ahead of the disk. This node must
+        # not lead again before a restart has rebuilt it from the log.
+        self.log_failed = False
 
         # Election timing
         self.last_heartbeat_time = time.time()
@@ -319,7 +331,7 @@ class MultiMasterGFS:
     def start_election(self):
         """Start leader election process"""
         with self.state_lock:
-            if self.state == MasterState.LEADER:
+            if self.state == MasterState.LEADER or self.log_failed:
                 return
                 
             self.state = MasterState.CANDIDATE
@@ -408,8 +420,9 @@ class MultiMasterGFS:
             self.peer_acks = {}
             # What an earlier leader, or this node earlier on, knew about the
             # replicas may be out of date.
-            self.leased = {}
+            self.leased = set()
             self.replica_versions = {}
+            self.replication.forget_deletions()
 
             self.logger.info(f"Became leader for term {self.current_term}")
 
@@ -492,6 +505,7 @@ class MultiMasterGFS:
                 # Locations are rebuilt from heartbeats, never adopted from a
                 # peer's view of them (ADR-001).
                 cd['locations'] = set()
+                cd['members'] = set(cd.get('members', ()))
                 cd.pop('primary', None)
                 cd.pop('lease_expiry', None)
                 self.chunks[handle] = ChunkMetadata(**cd)
@@ -601,6 +615,7 @@ class MultiMasterGFS:
             for handle, chunk in self.chunks.items():
                 chunk_dict = asdict(chunk)
                 chunk_dict['locations'] = list(chunk_dict['locations'])
+                chunk_dict['members'] = sorted(chunk_dict['members'])
                 data['chunks'][handle] = chunk_dict
             
             return json.dumps(data)
@@ -717,7 +732,8 @@ class MultiMasterGFS:
                 continue
             freed = chunk.locations
             chunk.locations = set()
-            self.ec.retired.add(handle)
+            chunk.retired = True
+            self.commit(OP_RETIRE_REPLICAS, chunk_handle=handle)
 
             # Clearing master-side locations is not enough: the bytes are
             # still on those disks, and the ordinary GC diff will never flag
@@ -761,7 +777,17 @@ class MultiMasterGFS:
         self.metadata_version = max(self.metadata_version + 1,
                                     self.led_term * LEASE_VERSIONS_PER_TERM)
         if self.durable:
-            self.oplog.append(op, version=self.metadata_version, **fields)
+            try:
+                self.oplog.append(op, version=self.metadata_version, **fields)
+            except Exception as e:
+                # The operation is in memory and not in the log. A retry would
+                # find it done and be confirmed, and a restart would lose it.
+                # Set without state_lock; see is_leader().
+                self.log_failed = True
+                self.state = MasterState.FOLLOWER
+                self.logger.error(f'log write failed ({e}); this master stops '
+                                  f'leading until it is restarted')
+                raise
             self._maybe_checkpoint()
         else:
             # Legacy snapshot mode, kept so the benchmark suite can measure
@@ -828,6 +854,7 @@ class MultiMasterGFS:
                 handle=handle,
                 version=rec.get('chunk_version', 1),
                 locations=set(),   # rebuilt from heartbeats, never logged
+                members=set(rec.get('members', ())),
                 size=0)
             fm = self.files.get(rec['filename'])
             if fm is not None:
@@ -857,6 +884,12 @@ class MultiMasterGFS:
             c = self.chunks.get(rec['chunk_handle'])
             if c is not None:
                 c.version = rec['chunk_version']
+                c.members = set(rec.get('members', ()))
+
+        elif op == OP_RETIRE_REPLICAS:
+            c = self.chunks.get(rec['chunk_handle'])
+            if c is not None:
+                c.retired = True
 
         else:
             self.logger.warning(f'recovery: ignoring unknown op {op!r}')
@@ -871,14 +904,16 @@ class MultiMasterGFS:
         Replica locations are excluded on purpose: the chunk servers are the
         authority on what they actually hold, and the master rebuilds the
         location map from heartbeats within one heartbeat interval of
-        starting. A logged location is a lie as soon as a disk dies.
+        starting. A logged location is a lie as soon as a disk dies. `members`
+        is not a location: it says whose copy to trust, not where one is.
         """
         return {
             'files': {k: asdict(v) for k, v in self.files.items()},
             'directories': {k: asdict(v) for k, v in self.directories.items()},
             'chunks': {
                 h: {'handle': c.handle, 'version': c.version,
-                    'size': c.size, 'checksum': c.checksum}
+                    'size': c.size, 'checksum': c.checksum,
+                    'members': sorted(c.members), 'retired': c.retired}
                 for h, c in self.chunks.items()
             },
             'version': self.metadata_version,
@@ -897,7 +932,9 @@ class MultiMasterGFS:
             self.chunks[handle] = ChunkMetadata(
                 handle=d['handle'], version=d.get('version', 1),
                 locations=set(), size=d.get('size', 0),
-                checksum=d.get('checksum'))
+                checksum=d.get('checksum'),
+                members=set(d.get('members', ())),
+                retired=d.get('retired', False))
         self.metadata_version = snap.get('version', 0)
         self.current_term = max(self.current_term, snap.get('term', 0))
 
@@ -1024,6 +1061,7 @@ class MultiMasterGFS:
                 # Restore chunks metadata
                 for handle, chunk_data in data.get('chunks', {}).items():
                     chunk_data['locations'] = set(chunk_data['locations'])
+                    chunk_data['members'] = set(chunk_data.get('members', ()))
                     self.chunks[handle] = ChunkMetadata(**chunk_data)
                 
                 # Restore consensus state
@@ -1050,6 +1088,7 @@ class MultiMasterGFS:
                 for handle, chunk in self.chunks.items():
                     chunk_dict = asdict(chunk)
                     chunk_dict['locations'] = list(chunk_dict['locations'])
+                    chunk_dict['members'] = sorted(chunk_dict['members'])
                     data['chunks'][handle] = chunk_dict
                 
                 with open(self.metadata_file, 'w') as f:
@@ -1128,7 +1167,7 @@ class MultiMasterGFS:
             available_servers = [
                 server_id for server_id in chunk.locations
                 if server_id in self.chunk_servers and
-                time.time() - self.chunk_servers[server_id].last_heartbeat < HEARTBEAT_INTERVAL * 2
+                time.time() - self.chunk_servers[server_id].last_heartbeat < LEASE_SILENCE_SECONDS
                 and f'{self.chunk_servers[server_id].address}:'
                     f'{self.chunk_servers[server_id].port}' not in failed_servers
             ]
@@ -1142,17 +1181,19 @@ class MultiMasterGFS:
                 # Grant lease to server with most available space
                 primary = max(available_servers, 
                              key=lambda s: self.chunk_servers[s].available_space)
-            elif (self.leased[chunk_handle] == set(available_servers)
+            elif (chunk.members == set(available_servers)
                     and chunk.version > failed_version):
                 return primary      # the current lease still holds
             
             # Counting on from the version we know is not enough: a previous
             # leader may have granted leases it never told us about. Our term
-            # is higher than its term, so start from that.
-            chunk.version = max(chunk.version + 1,
+            # is higher than its term, so start from that. If every master
+            # restarted, the term can be lower, but the servers know.
+            chunk.version = max(self.clone_version(chunk_handle) + 1,
                                 self.led_term * LEASE_VERSIONS_PER_TERM)
             chunk.locations = set(available_servers)
-            self.leased[chunk_handle] = set(available_servers)
+            chunk.members = set(available_servers)
+            self.leased.add(chunk_handle)
             chunk.primary = primary
             chunk.lease_expiry = time.time() + LEASE_TIMEOUT
             # A granted lease means a write is coming, so treat the chunk as
@@ -1162,7 +1203,8 @@ class MultiMasterGFS:
             # Logged before the client hears of it, so that this node cannot
             # hand out the same version again after a restart.
             self.commit(OP_BUMP_CHUNK_VERSION, chunk_handle=chunk_handle,
-                        chunk_version=chunk.version)
+                        chunk_version=chunk.version,
+                        members=sorted(chunk.members))
             
             self.logger.info(f"Granted lease for chunk {chunk_handle} to {primary} , version = {chunk.version}")
             return primary
@@ -1171,23 +1213,20 @@ class MultiMasterGFS:
         """A server reports a replica. Only one that missed nothing becomes a
         location, because any location can be read and can become primary.
 
-        Once this leader has granted a lease, a replica outside it has to be
-        at least at that version. Before that, the leader cannot know who was
-        in the last lease, so the highest version reported decides.
+        The members of the newest lease missed nothing. Neither did a copy
+        that was made of one of them, which has the lease's version.
         """
         chunk = self.chunks[handle]
         versions = self.replica_versions.setdefault(handle, {})
         versions[server_id] = version
-        if handle in self.leased:
-            if server_id in chunk.locations:
-                return
-            if version >= chunk.version:
-                chunk.locations.add(server_id)
-        else:
-            chunk.locations.add(server_id)
-            newest = max(versions.get(s, 0) for s in chunk.locations)
-            chunk.locations = {s for s in chunk.locations
+        newest = max(versions.values())
+        if newest > chunk.version or not chunk.members:
+            # A lease was granted that this leader never heard of, or the
+            # members are not known. The highest version has to decide.
+            chunk.locations = {s for s in chunk.locations | {server_id}
                                if versions.get(s, 0) == newest}
+        elif server_id in chunk.members or version == chunk.version:
+            chunk.locations.add(server_id)
 
         if server_id in chunk.locations:
             self.replication.note_replica_present(handle, server_id)
@@ -1196,12 +1235,10 @@ class MultiMasterGFS:
             self.replication.delete_stale(handle, server_id)
 
     def clone_version(self, chunk_handle: str) -> int:
-        """The version a new copy gets, so that note_replica accepts it."""
-        if chunk_handle in self.leased:
-            return self.chunks[chunk_handle].version
-        versions = self.replica_versions.get(chunk_handle, {})
-        return max((versions.get(s, 0) for s in self.chunks[chunk_handle].locations),
-                   default=0)
+        """The version a new copy gets: the newest that anyone knows of, so
+        that note_replica accepts it and no older lease can write to it."""
+        return max([self.chunks[chunk_handle].version,
+                    *self.replica_versions.get(chunk_handle, {}).values()])
 
     def background_tasks(self):
         """Background tasks for garbage collection and replication monitoring"""
@@ -1218,7 +1255,12 @@ class MultiMasterGFS:
                     # Queue clone work for anything under-replicated. The
                     # tasks go out on the next heartbeat reply to whichever
                     # server was chosen as target. ADR-003.
-                    if self.is_leader():
+                    for handle in [h for h in self.replica_versions
+                                   if h not in self.chunks]:
+                        del self.replica_versions[handle]
+                        self.leased.discard(handle)
+
+                    if self.is_leader() and self.has_leader_lease():
                         live = self.live_chunk_servers()
                         scheduled = self.replication.plan(
                             self.chunks, self.chunk_servers, live)
@@ -1723,10 +1765,13 @@ def leader_only(response_type):
             refusal = response_type(
                 success=False,
                 message="Not the leader master, please retry with the leader")
-            if not (self.master.is_leader() and self.master.has_leader_lease()):
-                return refusal
-            response = handler(self, request, context)
-            # Again: it may have been replaced while waiting for a lock.
+            # Checked with the lock held. A successor's state is adopted under
+            # the same lock, so nothing can be added on top of that state.
+            with self.master.metadata_lock:
+                if not (self.master.is_leader() and self.master.has_leader_lease()):
+                    return refusal
+                response = handler(self, request, context)
+            # Again: it may have been replaced meanwhile.
             return response if self.master.is_leader() else refusal
         return checked
     return decorate
@@ -2003,6 +2048,7 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 handle=chunk_handle,
                 version=1,
                 locations=set(selected_servers),
+                members=set(selected_servers),
                 last_modified=time.time()
             )
             
@@ -2024,7 +2070,8 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                                filename=normalized_filename,
                                chunk_index=chunk_index,
                                chunk_handle=chunk_handle,
-                               chunk_version=chunk_metadata.version)
+                               chunk_version=chunk_metadata.version,
+                               members=sorted(chunk_metadata.members))
             
             self.master.logger.info(f"Allocated chunk {chunk_handle} for file {normalized_filename}")
             return gfs_pb2.AllocateChunkResponse(
@@ -2162,7 +2209,7 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
             # the target simply starts reporting the chunk.
             for handle in chunks:
                 chunk = self.master.chunks.get(handle)
-                if chunk is not None and handle in self.master.ec.retired:
+                if chunk is not None and chunk.retired:
                     # Superseded by shards: this server has not acted on the
                     # delete order yet. Not a location any more, and order it
                     # again in case the reply that carried it was lost.
@@ -2181,16 +2228,20 @@ class MasterServiceServicer(gfs_pb2_grpc.MasterServiceServicer):
                 if (server_id in chunk.locations and handle not in chunks
                         and chunk.last_modified < settled_before):
                     chunk.locations.discard(server_id)
+                    self.master.replica_versions.get(handle, {}).pop(server_id, None)
 
-            if not self.master.is_leader():
+            if not (self.master.is_leader() and self.master.has_leader_lease()):
                 # Followers track locations so they are useful immediately on
-                # promotion, but only the leader hands out work.
+                # promotion, but only the leader hands out work. Not one that
+                # may have been replaced: it would order the deletion of
+                # chunks that its successor created.
                 return gfs_pb2.HeartbeatResponse(success=True)
 
             # ---- reclaim orphaned and stale replicas (ADR-004) ----
             self.master.replication.plan_deletions({server_id: chunks},
                                                    self.master.chunks)
-            to_delete = self.master.replication.deletions_for(server_id)
+            to_delete = self.master.replication.deletions_for(
+                server_id, self.master.chunks)
 
             # ---- hand out clone work (ADR-003) ----
             tasks = self.master.replication.tasks_for(
@@ -2834,6 +2885,7 @@ class MasterElectionServiceServicer(gfs_pb2_grpc.MasterElectionServiceServicer):
                         self.master.chunks.clear()
                         for handle, chunk_data in data.get('chunks', {}).items():
                             chunk_data['locations'] = set(chunk_data['locations'])
+                            chunk_data['members'] = set(chunk_data.get('members', ()))
                             self.master.chunks[handle] = ChunkMetadata(**chunk_data)
                         
                         self.master.metadata_version = version

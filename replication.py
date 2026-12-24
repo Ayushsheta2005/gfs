@@ -220,12 +220,25 @@ class ReplicationManager:
             self.stats['deletes_issued'] += queued
             return queued
 
-    def deletions_for(self, server_id: str, limit: int = 64) -> List[str]:
-        """Handles for this server to reclaim, dequeued as they are handed out."""
+    def forget_deletions(self):
+        """For a new leader: these were decided under an earlier one."""
+        with self._lock:
+            self._pending_deletes.clear()
+
+    def deletions_for(self, server_id: str, chunks: dict, limit: int = 64) -> List[str]:
+        """Handles for this server to reclaim, dequeued as they are handed out.
+
+        Checked again here, because an order can wait for many heartbeats, and
+        the server may have been given a good copy since, or be getting one.
+        """
         with self._lock:
             pending = self._pending_deletes.get(server_id)
             if not pending:
                 return []
+            for h in list(pending):
+                if ((h in chunks and server_id in chunks[h].locations)
+                        or self._in_flight.get(h, (None,))[0] == server_id):
+                    pending.discard(h)
             batch = list(pending)[:limit]
             for h in batch:
                 pending.discard(h)

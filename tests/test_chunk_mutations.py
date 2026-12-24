@@ -204,6 +204,37 @@ def test_a_copied_replica_refuses_writers_that_do_not_know_the_copy(servers):
     assert c.data().endswith(b'two|')
 
 
+def test_a_copied_replica_still_refuses_them_after_a_restart(servers, tmp_path):
+    a, b, c = servers
+    assert a.append(b'one|', [b], version=5).success
+    assert c.core._clone_chunk(CHUNK, [('127.0.0.1', b.port, 'b')], 5)
+    b.grpc.stop(0).wait()
+    again = Server('s1', tmp_path / 's1')
+    try:
+        assert not a.append(b'two|', [again], version=5).success
+        assert a.append(b'two|', [again, c], version=6).success
+    finally:
+        again.channel.close()
+        again.grpc.stop(0)
+
+
+def test_a_replica_that_moved_on_is_not_copied_as_an_older_version(servers):
+    a, b, c = servers
+    assert a.append(b'x', [b], version=6).success
+    assert not c.core._clone_chunk(CHUNK, [('127.0.0.1', b.port, 'b')], 5)
+
+
+def test_a_copy_gets_its_version_after_its_data(servers, monkeypatch):
+    """A crash in between must leave something that looks old, not complete."""
+    a, b, c = servers
+    assert a.append(b'one|', [b], version=5).success
+    real, seen = c.core.save_version, []
+    monkeypatch.setattr(c.core, 'save_version',
+                        lambda *args: (seen.append(c.data()), real(*args)))
+    assert c.core._clone_chunk(CHUNK, [('127.0.0.1', b.port, 'b')], 5)
+    assert seen == [b'one|']
+
+
 def test_a_replica_still_knows_its_version_after_a_restart(servers, tmp_path):
     """The master tells by it whether the replica missed anything."""
     a, b, c = servers

@@ -153,3 +153,86 @@ def test_a_replaced_leaders_last_heartbeats_keep_their_old_term(cluster):
     released.set()
     time.sleep(0.2)
     assert c.state == M.MasterState.LEADER
+
+
+def test_nothing_is_added_on_top_of_the_successors_state(cluster):
+    """A create was waiting for the lock while this master was replaced and
+    adopted the new leader's state. Carried out then, it made that state look
+    newer than the leader's own."""
+    a = cluster['A']
+    cluster.elect('A')
+    service, answer = M.MasterElectionServiceServicer(a), []
+    with a.metadata_lock:
+        t = threading.Thread(target=lambda: answer.append(cluster.create('A', '/late')))
+        t.start()
+        time.sleep(0.2)
+        term, version = a.current_term + 1, 10 * M.LEASE_VERSIONS_PER_TERM
+        service.SendHeartbeat(pb.MasterHeartbeatRequest(
+            master_id='C', term=term, is_primary=True), None)
+        assert service.SyncMetadata(pb.SyncMetadataRequest(
+            master_id='C', term=term, version=version,
+            metadata_json=cluster['C']._serialize_metadata()), None).success
+    t.join()
+    assert answer == [False]
+    assert '/late' not in a.files
+    assert a.metadata_version == version
+
+
+def test_a_leader_that_cannot_log_steps_down_until_it_is_restarted(cluster, monkeypatch):
+    """The operation is in its memory but not in its log. A retry found the
+    chunk, was told 'success', and a restart lost it."""
+    a = cluster['A']
+    cluster.elect('A')
+    assert cluster.create('A', '/a')
+
+    def full(*args, **fields):
+        raise OSError('no space left on device')
+    with monkeypatch.context() as disk:
+        disk.setattr(a.oplog, 'append', full)
+        with pytest.raises(OSError):
+            cluster.create('A', '/lost')
+    assert not cluster.create('A', '/lost')     # there is space again
+    a.start_election()
+    assert a.state == M.MasterState.FOLLOWER
+    cluster.elect('B')
+    assert cluster.create('B', '/b')
+
+
+def test_a_new_leader_starts_without_old_beliefs(cluster):
+    a = cluster['A']
+    cluster.elect('A')
+    a.leased.add('c1')
+    a.replica_versions['c1'] = {'cs0': 9}
+    a.replication.delete_stale('c1', 'cs0')
+    cluster.elect('B')
+    cluster.wait(lambda: a.leader_id == 'B')
+    cluster.elect('A')
+    assert not a.leased and not a.replica_versions
+    assert a.replication.deletions_for('cs0', {}) == []
+
+
+def test_winning_the_vote_is_not_yet_contact_with_a_majority(cluster):
+    """A voter may vote again in a later term. One that answered a heartbeat
+    has promised to wait."""
+    a = cluster['A']
+    a.send_heartbeats_to_peers = lambda: None
+    a.current_term, a.state = 1, M.MasterState.CANDIDATE
+    a.become_leader()
+    assert a.is_leader() and not a.has_leader_lease()
+
+
+def test_a_sync_carries_the_version_of_its_own_contents(cluster):
+    """Labelled with a later version, it hid the change in between."""
+    a, sent = cluster['A'], []
+    cluster.elect('A')
+
+    class Record:
+        def SyncMetadata(self, request, timeout=None):
+            sent.append(request)
+            return pb.SyncMetadataResponse(success=True)
+    old = a.metadata_version
+    a.connect_to_peer = lambda peer: (
+        setattr(a, 'metadata_version', a.metadata_version + 1), Record())[1]
+    a.sync_metadata_to_peers()
+    cluster.wait(lambda: len(sent) == 2)
+    assert [r.version for r in sent] == [old, old]

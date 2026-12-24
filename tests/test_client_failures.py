@@ -14,6 +14,7 @@ import grpc  # noqa: E402
 import pytest  # noqa: E402
 
 import client as C  # noqa: E402
+import gfs_config  # noqa: E402
 import gfs_pb2 as pb  # noqa: E402
 
 
@@ -168,3 +169,55 @@ def test_every_metadata_call_looks_for_the_new_leader(monkeypatch, failure):
                         lambda **kw: setattr(client, 'current_leader', 'new') or True)
     assert client.create_file('/f')
     assert client.current_leader == 'new'
+
+
+# ------------------------------------------------- while a replica is dead
+class DeadReplica(FakeServers):
+    """The push fails until the master notices, `noticed_after` seconds in.
+    Then one mutation fails as well."""
+
+    def __init__(self, clock, noticed_after):
+        super().__init__([Reply()])
+        self.clock, self.noticed_after = clock, noticed_after
+        self.lease_requests, self.mutations = [], 0
+
+    def RequestLease(self, request, **kw):
+        self.lease_requests.append(request)
+        reply = super().RequestLease(request, **kw)
+        reply.chunk_version = 5
+        return reply
+
+    def PushData(self, request, **kw):
+        return Reply(pipeline_complete=self.clock[0] >= self.noticed_after)
+
+    def _mutate(self):
+        self.mutations += 1
+        return Reply(success=self.mutations > 1, offset=0, failed_servers=['cs9:1'])
+
+    def WriteChunk(self, request, **kw):
+        return self._mutate()
+
+    def AppendChunk(self, request, **kw):
+        return self._mutate()
+
+
+@pytest.mark.parametrize('operation', ['write', 'append'])
+def test_a_write_outlasts_the_time_until_a_dead_server_is_noticed(monkeypatch, operation):
+    """Three attempts were over within a second, and the write failed."""
+    clock = [0.0]
+    monkeypatch.setattr(C.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(C.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
+    client = make_client(monkeypatch)
+    client.current_leader = 'leader'
+    servers = DeadReplica(clock, gfs_config.LEASE_SILENCE_SECONDS)
+    monkeypatch.setattr(client, 'get_master_stub', lambda a: servers)
+    monkeypatch.setattr(client, 'get_chunk_server_stub', lambda a, p: servers)
+    if operation == 'write':
+        assert client._write_chunk_with_lease('chunk_x', 0, b'data', [])
+    else:
+        assert client._record_append_with_lease('chunk_x', b'data', [], '/f', 0) == 0
+    # A failed push changed nothing, so it needs no new lease. The failed
+    # mutation does, without the server that did not confirm it.
+    *pushes, last = servers.lease_requests
+    assert all(r.failed_version == 0 for r in pushes)
+    assert last.failed_version == 5 and list(last.failed_servers) == ['cs9:1']
