@@ -67,7 +67,7 @@ pytest -q
 
 `pytest -q -m "not slow"` leaves out the tests that start real clusters and finishes in seconds. The full suite takes several minutes.
 
-`.github/workflows/tests.yml` runs the fast tests on every push. It was written and checked locally and has not run on GitHub yet.
+`.github/workflows/tests.yml` runs the fast tests on every push.
 
 ## Benchmarks
 
