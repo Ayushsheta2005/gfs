@@ -123,7 +123,7 @@ CLIENT_CACHE_TTL = _env_float('GFS_CLIENT_CACHE_TTL', 60.0)
 # --------------------------------------------------------------------------
 REPLICATION_FACTOR = _env_int('GFS_REPLICATION_FACTOR', 3)
 # A mutation needs this many replicas, and every one of them must confirm it.
-# Any two such sets share a server, which is what makes fencing work (ADR-011).
+# Two, so that one server's disk is never the only one with a confirmed write.
 MIN_WRITE_REPLICAS = REPLICATION_FACTOR // 2 + 1
 
 # Cap on clone tasks in flight, so recovering from a lost node does not

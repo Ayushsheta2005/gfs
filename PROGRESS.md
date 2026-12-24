@@ -69,7 +69,7 @@ Worth being able to name these; an interviewer who reads the code will find
 them anyway.
 
 1. **The metadata path is not consensus.** No replicated log, no majority ack
-   before reply. The simulator still loses an acknowledged write on 155 of
+   before reply. The simulator still loses an acknowledged write on 157 of
    1000 fault schedules after all fixes.
 2. **Group commit is implemented but disabled**, because `commit()` runs
    under `metadata_lock` so no batch ever forms. Narrowing that lock is the
@@ -128,7 +128,7 @@ above, not by reading. Worth keeping for the interview doc.
 
 ## Notes / gotchas hit so far
 
-- Python 3.9 is the only interpreter on this machine; no `match`, no `X | Y`
+- The code has to run on Python 3.9; no `match`, no `X | Y`
   type syntax. `tuple[...]` annotations are fine.
 - `timeout(1)` is not installed on macOS — use Python-side deadlines in scripts.
 - Cold boot of a 3+3 cluster is ~15 s, dominated by the initial election

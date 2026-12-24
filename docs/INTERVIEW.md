@@ -34,8 +34,9 @@ on a whiteboard and name what breaks at each step. Everything else follows.
 
 **Where it breaks:** if a secondary misses step 5, the write is not confirmed.
 The client asks again, naming the server that failed, and gets a new lease with
-a higher version and without that server. The version on the server's disk is
-now too old, so the master will not list it again until it has been re-copied.
+a higher version and without that server. The master logs which servers belong
+to each lease, and trusts only those and copies made of them. So the server is
+not listed again until it has been re-copied, even by a new leader.
 It used to be enough if one of two secondaries confirmed. Then the one that had
 missed the write could become primary and overwrite it everywhere.
 
@@ -65,8 +66,8 @@ Say this plainly, don't let them find it:
 > peers best-effort. So failover can lose acknowledged writes.
 
 Then: *"I quantified it rather than guessing. Under 1,000 harsh fault schedules
-my simulator loses an acknowledged write in 411. Catch-up on promotion cuts that
-to 155, and only a real replicated log closes it."*
+my simulator loses an acknowledged write in 401. Catch-up on promotion cuts that
+to 157, and only a real replicated log closes it."*
 
 This answer is strictly better than claiming consensus and getting caught.
 
@@ -134,9 +135,14 @@ Lead with the simulator one — it's the best story.
 > The follow-up is as good as the bug: twice the simulator was too kind. It used
 > 0.5 s leases where production uses 60 s, so it could not see that a new
 > leader reused lease **versions**. With the real constant, about half of all
-> fault schedules failed. Fixed by starting versions from the term. It also
+> fault schedules failed, because versions were not logged either. Fixed by
+> logging them and starting them from the term. It also
 > copied writes across partitions, so it lost 23 writes where the corrected
-> model loses 155.
+> model loses 157.
+
+The one the simulator could not find came from a code review: after a failover,
+stale replicas that reported first were trusted, and the good ones deleted.
+The model has no replicas. Fixed by logging the members of each lease.
 
 Others, if asked for more: `move_path` crashed on any nested directory
 move; `master_lock` was commented out while three call sites used it; the
@@ -153,7 +159,7 @@ people who assembled something.
 > Metadata durability across failover. The oplog makes a *single* master
 > crash-safe, but the multi-master layer isn't consensus, so a write
 > acknowledged by a leader that then dies — with no peer having received it —
-> is gone. My simulator still hits that on **155 of 1000 fault schedules**
+> is gone. My simulator still hits that on **157 of 1000 fault schedules**
 > after all fixes. I know the shape of the fix (majority ack before reply,
 > i.e. a real replicated log); I haven't done it.
 
@@ -192,9 +198,9 @@ discipline to ship the slower-sounding-but-faster configuration.
 | | |
 |---|---|
 | Storage overhead, EC | 3.0× → 1.5×, 3 failures tolerated vs 2 (by construction) |
-| Simulation, 1000 fault schedules (about 12 faults in 20 s) | 155 lose an acknowledged write; 0 lease violations |
-| Same, without catch-up on promotion | 411 lose an acknowledged write |
-| Same, without term-based lease versions | 489 lease violations |
+| Simulation, 1000 fault schedules (about 12 faults in 20 s) | 157 lose an acknowledged write; 0 lease violations |
+| Same, without catch-up on promotion | 401 lose an acknowledged write |
+| Same, without term-based lease versions | 25 lease violations |
 
 Counts from the simulator are exact and repeatable: same seeds, same result.
 

@@ -125,6 +125,9 @@ between.
 
 - Every namespace mutation now costs an fsync on the request path. Mitigated
   by group commit — see [ADR-002](002-group-commit.md).
+- **A master whose log write fails steps down** until it is restarted. The
+  operation is already in its memory, so a retry would find it done and be
+  told "success", and a restart would lose it.
 - Two code paths now construct master state: the live handler and
   `apply_record`. **They can drift**, and if they do the master silently
   resurrects or loses files after a restart. This is the real risk the design

@@ -82,8 +82,8 @@ scale. Configurable via `GFS_EC_DATA_SHARDS` / `GFS_EC_PARITY_SHARDS`.
 - **Dropping the replicas is spread over several heartbeats**, and a chunk
   server keeps reporting a replica until it has deleted it. The master must
   not take that report as a location, or it sends readers to a copy that is
-  about to disappear. It remembers which chunks are retired
-  (`ECManager.retired`), and a client whose replicas all fail falls back to
+  about to disappear. It logs which chunks are retired
+  (`ChunkMetadata.retired`), and a client whose replicas all fail falls back to
   the shards. This made reads fail about two seconds after a conversion.
 - **Not solved: a write during the conversion can be lost.** The version is
   not compared before the replicas are dropped, so shards of the old contents

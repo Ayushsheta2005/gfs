@@ -189,14 +189,14 @@ because a run stops at its first violation.
 
 | Configuration | acknowledged write lost | lease versions out of order |
 |---|---|---|
-| none of the three rules | 464 | 534 |
-| without catch-up | 411 | 0 |
-| without the leader lease | 171 | 52 |
-| without the term in lease versions | 155 | 489 |
-| all three | **155** | **0** |
+| none of the three rules | 464 | 382 |
+| without catch-up | 401 | 0 |
+| without the leader lease | 175 | 56 |
+| without the term in lease versions | 157 | 25 |
+| all three | **157** | **0** |
 
-Both lease rules are needed, and catch-up cuts lost writes from 411 to 155.
-Those 155 stay until the metadata path becomes a real replicated log: the
+Both lease rules are needed, and catch-up cuts lost writes from 401 to 157.
+Those 157 stay until the metadata path becomes a real replicated log: the
 write was in the old leader's log, and neither the new leader nor any peer it
 could reach had received it. The fault schedules are much harsher than real
 life, about 12 faults in 20 seconds, so this is not a failure rate.
@@ -205,6 +205,10 @@ An earlier version of this table said 23. That model copied each write to all
 running masters at once, even across a partition, and merged the states of all
 peers on promotion. `master.py` does neither. The lesson is the one stated at
 the top: a simulator only tests the model.
+
+The model covers elections, leases and the metadata push. It does not cover
+which replicas the master trusts, so it could not find the stale-replica bug
+described in ADR-011.
 
 `at_most_one_leader_per_term` and `term_never_decreases` never fired, before
 or after. That says less than it seems to: the model keeps a node's vote

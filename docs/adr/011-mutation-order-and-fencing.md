@@ -42,25 +42,40 @@ version than the master's is stale: it is never used and is garbage collected.
    primary restarts.
 3. **Every chunk server refuses a version lower than the newest it has seen,
    and one such refusal fails the whole mutation.** A lease needs at least two
-   of the three replicas, and every replica in it has to confirm. Any two such
-   sets share a server. So once the new primary has completed one mutation,
+   of the three replicas, and every replica in it has to confirm. The replicas
+   of a new lease come from the previous one, or are copies of one of them,
+   which is fenced (7). So once the new primary has completed one mutation,
    the old one cannot complete any.
 4. **Every new lease has a higher version than all earlier ones**, whichever
-   leader granted them: `max(version + 1, term * 1,000,000)`, logged before
-   the client hears of it. A new leader has a higher term, so its versions are
-   higher even than those of leases it was never told about.
-5. **A lease is for a fixed set of replicas.** When a server dies, or the
-   client reports that a mutation failed, the next request gets a new version
-   and the replicas that are left.
-6. **A replica that was left out is recognised by its version.** Chunk servers
-   keep it on disk and report it in every heartbeat. The master lists only
-   replicas that are at the version of the newest lease it granted. A new
-   leader has granted none yet, so it goes by the highest version reported.
-   Stale replicas are deleted once three good ones exist, not before.
+   leader granted them: one more than the newest version known, and at least
+   `term * 1,000,000`, logged before the client hears of it. A new leader has
+   a higher term, so its versions are higher even than those of leases it was
+   never told about. "Known" includes what the chunk servers report, because
+   the term is saved only in checkpoints and can fall back when every master
+   restarts.
+5. **A lease is for a fixed set of replicas, and the set is logged with it.**
+   Each member has every confirmed mutation, because each had to confirm it.
+   When a server dies, or the client reports that a mutation failed, the next
+   request gets a new version and the replicas that are left.
+6. **The master trusts a replica only if it is a member of the newest lease,
+   or has that lease's version.** The second case is a copy made since. Chunk
+   servers keep the version on disk and report it in every heartbeat. If one
+   reports a version newer than any the master knows, there was a lease it
+   never heard of, and only the highest version counts. Stale replicas are
+   deleted once three good ones exist, not before.
 7. **Copying a replica fences its source.** From the moment it is read, it
    refuses mutations under the current lease. One that arrived later would be
-   on every replica its client knows, and missing from the copy. The client's
-   retry gets a new lease that includes the copy.
+   on every replica its client knows, and missing from the copy. The client
+   needs a new lease then, which includes the copy if it has been reported.
+   The fence is in memory, so a restarted server refuses every version it had
+   on disk: it may have been copied before.
+
+An earlier version of rule 6 had no list of members. A new leader went by the
+highest version reported *so far*. In a review, two servers that had been away
+came back before the up-to-date ones had reported. Readers got old data, the
+two were given a lease, and the good copies were deleted, in three of three
+runs on real processes. `test_stale_replicas_that_report_first_are_not_believed`
+covers it.
 
 Right after a failover the old and the new primary can each hold their own
 lock and forward to the other. A server waiting for the lock therefore
@@ -78,16 +93,16 @@ fails if that takes as long as the RPC timeout.
   explain: gaps, buffering limits, and what to do when a serial never arrives.
 - **Require the grant to reach a majority of masters before replying.** The
   right answer in a system with a replicated log. This one has none (ADR-007).
-
 - **Confirm with a majority and repair the rest later.** Writes would continue
   without a pause when one replica is slow. It needs a record of which replica
   missed what; the version only says that it missed something.
 
 ## Consequences
 
-- **A write waits when a replica dies**, until the master drops that server
-  (two missed heartbeats, 10 s) and leaves it out of the next lease. That was
-  already so, because the data is pushed to every replica first.
+- **A write waits when a replica dies**, until the master leaves that server
+  out of the next lease (two missed heartbeats, 10 s). The client keeps trying
+  for 15 s. It has always needed every replica, because the data is pushed to
+  all of them first, but it used to give up within a second.
 - **A failed append may have been applied on some replicas.** The client
   retries, so a record can appear twice, and replicas can differ in regions
   that were never confirmed. This is the paper's at-least-once append.
@@ -110,8 +125,13 @@ fails if that takes as long as the RPC timeout.
 
 ### Not solved
 
-- The grant is not replicated before the client uses it. If the leader dies at
-  that moment, while a server with an older replica comes back and the client's
-  last write is still on its way, a new leader could accept the older replica.
-- If every replica in the newest lease is lost for good and two older ones
-  return to a new leader, it serves those, without the later writes.
+- The grant is not replicated before the client uses it. If the leader dies
+  before another master has it, a replica that the grant left out still counts
+  as a member for the new leader, until a server reports the newer version. If
+  it gets into a lease before that, what was confirmed without it is lost.
+- If every trusted replica is lost for good, the chunk stays unavailable, even
+  if older replicas exist. There is no command to accept an older one.
+- A server that loses a chunk's file while a lease is valid creates an empty
+  one for the next mutation, with zeros up to its offset, and confirms it.
+- Replicas that were already stale before versions were stored on disk are not
+  detected.

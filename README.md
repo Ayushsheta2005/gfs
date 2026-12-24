@@ -19,13 +19,15 @@ A course project: a Python implementation of the ideas in the [Google File Syste
 Also not solved:
 
 - **Some damage to the operation log goes unnoticed.** A record whose contents changed fails its checksum and stops recovery with an error. A damaged *length* field instead looks like a write cut off by a crash, and everything after it is dropped silently. If the newest checkpoint is damaged, recovery falls back to the previous one, and the operations in between are missing.
-- **There is a gap after a failover.** Reads and writes fail until the chunk servers have reported to the new leader. That takes a few seconds if the old leader died, and longer if it hangs, because each chunk server first waits for its heartbeat to the old one to time out (10 s).
+- **There is a gap after a failover.** Reads and writes of a chunk fail until servers with up-to-date replicas have reported to the new leader. That takes a few seconds if the old leader died, and longer if it hangs, because each chunk server first waits for its heartbeat to the old one to time out (10 s).
 - **Votes are not written to disk.** A master that restarts within a term could vote twice.
 - **Overwriting a chunk while it is being erasure-coded can lose the overwrite.** The version is not checked again before the replicas are dropped. Erasure coding is off by default. Converted files are read-only, and deleting one leaves its shards on disk.
 - **Checksums are not verified on read**, so a corrupted replica is served as it is.
 - **No authentication, and chunk handles are not validated.** A crafted handle can reach files outside the storage directory. Run it only on a trusted network.
-- **Writes to a chunk pause when one of its servers dies**, for about 10 s, until the master leaves that server out. Every replica in the lease has to confirm a write. See [ADR-011](docs/adr/011-mutation-order-and-fencing.md).
-- **Appends are at-least-once.** A record whose append was retried can appear twice, as in the paper. In the same way, a create that is retried after a timeout can report that the file already exists.
+- **Writes to a chunk pause when one of its servers dies**, for about 10 s, until the master leaves that server out. Every replica in the lease has to confirm a write. The client keeps trying for 15 s. See [ADR-011](docs/adr/011-mutation-order-and-fencing.md).
+- **Appends are at-least-once.** A record whose append was retried can appear twice, as in the paper. In the same way, a create that is retried after a timeout can report that the file already exists, and a retried delete that it was not found.
+- **A reader can see old data for up to a minute.** Clients cache chunk locations. If one of those servers misses a write and is left out of the next lease, its old copy stays readable until the cache entry expires.
+- **A master that cannot write its log stops leading until it is restarted**, even if the disk recovers.
 - **An interrupted erasure-coding conversion is not finished later.** Its shards stay on disk next to the replicas.
 - **On macOS `fsync` does not flush the drive's own cache**, so "durable" there means across a process crash, not a power cut.
 
