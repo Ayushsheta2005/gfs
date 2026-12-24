@@ -82,9 +82,10 @@ class SimMaster:
         # What a leader tracks
         self.chunk_servers: Dict[str, float] = {}     # id -> last heartbeat
         self.leases: Dict[str, dict] = {}             # chunk -> lease
-        self.versions: Dict[str, int] = {}            # chunk -> lease version
-        # This master's metadata: the writes in it, and its version.
+        # This master's metadata: the confirmed writes, the lease version of
+        # each chunk, and the version of the whole.
         self.committed: Set[str] = set()
+        self.versions: Dict[str, int] = {}
         self.metadata_version = 0
         self.last_leader_heartbeat = float('-inf')
         self.last_sync = 0.0
@@ -161,6 +162,7 @@ class SimMaster:
             newest = max(reachable, key=lambda m: m.metadata_version, default=self)
             if newest.metadata_version > self.metadata_version:
                 self.committed = set(newest.committed)
+                self.versions = dict(newest.versions)
                 self.metadata_version = newest.metadata_version
                 self.sim.record(f'{self.id} caught up from {newest.id}')
 
@@ -173,14 +175,13 @@ class SimMaster:
                           Msg('AppendEntries', self.term, self.id,
                               {'sent': self.sim.clock.now}))
 
-    def commit(self, op_id: str):
-        """Log a write, then push the whole state to the peers without
+    def commit(self):
+        """After a change to the metadata: push all of it to the peers without
         waiting for them, like commit() in master.py."""
         version = self.metadata_version + 1
         if self.TERM_IN_METADATA_VERSION:
             version = max(version, self.term * LEASE_VERSIONS_PER_TERM)
         self.metadata_version = version
-        self.committed.add(op_id)
         self.sync_metadata()
 
     def sync_metadata(self):
@@ -189,6 +190,7 @@ class SimMaster:
             self.net.send(self.id, peer,
                           Msg('SyncMetadata', self.term, self.id,
                               {'committed': set(self.committed),
+                               'versions': dict(self.versions),
                                'version': self.metadata_version}))
 
     # ---------------------------------------------------------- messages
@@ -253,6 +255,7 @@ class SimMaster:
         if (msg.term == self.term and src == self.leader_id
                 and msg.payload['version'] >= self.metadata_version):
             self.committed = set(msg.payload['committed'])
+            self.versions = dict(msg.payload['versions'])
             self.metadata_version = msg.payload['version']
 
     def _on_append_ack(self, src, msg):
@@ -278,7 +281,7 @@ class SimMaster:
     #    leader's leases outrank those of its predecessor, including ones it
     #    was never told about. Chunk servers refuse the lower version.
     #
-    # The flags exist so that tests can show each rule is needed.
+    # The flags exist so that a run can show what happens without a rule.
     ENFORCE_LEADER_LEASE = True
     TERM_IN_LEASE_VERSION = True
     # Without it, a deposed leader that logged more operations alone looks
@@ -303,13 +306,11 @@ class SimMaster:
         if existing and existing['expires'] > now:
             return True          # the client is sent to the current primary
 
-        # Survives a crash, as the logged version does in master.py. It is
-        # not replicated here: the worst case, a leader that dies before its
-        # grant reaches a peer.
         version = self.versions.get(chunk, 1) + 1
         if self.TERM_IN_LEASE_VERSION:
             version = max(version, self.term * LEASE_VERSIONS_PER_TERM)
         self.versions[chunk] = version
+        self.commit()
         self.leases[chunk] = {'holder': holder, 'term': self.term,
                               'expires': now + LEASE_TIMEOUT, 'version': version}
         self.sim.leases_granted.append((chunk, holder, version, now))
